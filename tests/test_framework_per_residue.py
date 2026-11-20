@@ -25,12 +25,19 @@ from proteinfoundation.nn.feature_factory.seq_feats import (
 )
 
 
-def _batch(b=2, n=6, framework=None):
+def _batch(b=2, n=6, framework=None, flag="use_framework_feature"):
+    """A batch with framework conditioning requested by default.
+
+    `flag` picks which mode is asked for: use_framework_feature (supply the
+    masked subset) or use_residue_type_feature (inverse folding, supply the
+    whole sequence).  They are separate flags on purpose -- see
+    OptionalResidueTypeSeqFeat.
+    """
     torch.manual_seed(0)
     batch = {
         "residue_type": torch.randint(0, 20, (b, n)),
         "mask": torch.ones(b, n, dtype=torch.bool),
-        "use_residue_type_feature": True,
+        flag: True,
     }
     if framework is not None:
         batch["framework_residue_mask"] = framework
@@ -63,6 +70,51 @@ def test_mask_dict_framework_key_also_works():
     assert torch.equal(feat.sum(-1) > 0, fw)
 
 
+def test_inverse_folding_is_not_hijacked_by_the_framework_mask():
+    """The whole point of the separate flag.
+
+    use_residue_type_feature means inverse folding: the WHOLE sequence is
+    supplied.  An antibody example carries a framework mask in every batch, so
+    if the two modes shared a flag, every inverse-folding batch drawn on such an
+    example would silently become a framework-only batch.
+    """
+    fw = torch.tensor([[1, 1, 0, 0, 0, 0]], dtype=torch.bool)
+    batch = _batch(b=1, framework=fw, flag="use_residue_type_feature")
+    feat = OptionalResidueTypeSeqFeat()(batch)
+    assert bool((feat.sum(-1) > 0).all()), "inverse folding must still supply every residue"
+
+
+def test_framework_flag_wins_when_both_are_set():
+    fw = torch.tensor([[1, 1, 0, 0, 0, 0]], dtype=torch.bool)
+    batch = _batch(b=1, framework=fw)
+    batch["use_residue_type_feature"] = True
+    assert torch.equal(OptionalResidueTypeSeqFeat()(batch).sum(-1) > 0, fw)
+
+
+def test_framework_flag_without_a_mask_falls_back_and_warns():
+    """Misconfiguration must not look like success.
+
+    With the flag set but no mask in the batch the feature cannot narrow
+    anything; it supplies the whole sequence and logs, rather than silently
+    conditioning on nothing.
+    """
+    batch = _batch(b=1)
+    feat = OptionalResidueTypeSeqFeat()
+    out = feat(batch)
+    assert bool((out.sum(-1) > 0).all())
+    assert feat._has_logged_missing_mask
+
+
+def test_mask_dict_without_residue_type_key_does_not_raise():
+    """A probe batch may carry mask_dict={"framework": ...} and nothing else."""
+    fw = torch.tensor([[1, 0, 1, 0, 1, 0]], dtype=torch.bool)
+    batch = _batch(b=1)
+    batch["mask_dict"] = {"framework": fw}
+    assert torch.equal(OptionalResidueTypeSeqFeat()(batch).sum(-1) > 0, fw)
+    # and the base feature falls back to the padding mask rather than KeyError
+    assert bool((ResidueTypeSeqFeat()(batch).sum(-1) > 0).all())
+
+
 def test_shared_key_is_not_narrowed():
     """The base feature (x1_aatype in the AE encoder) ignores the framework mask.
 
@@ -82,13 +134,13 @@ def test_shared_key_is_not_narrowed():
 
 
 def test_identical_to_base_without_framework_mask():
-    batch = _batch()
+    batch = _batch(flag="use_residue_type_feature")
     assert torch.equal(OptionalResidueTypeSeqFeat()(batch), ResidueTypeSeqFeat()(batch))
 
 
 def test_disabled_flag_still_returns_zeros():
     batch = _batch(framework=torch.ones(2, 6, dtype=torch.bool))
-    batch["use_residue_type_feature"] = False
+    batch["use_framework_feature"] = False
     # The disabled branch needs a coordinate key to size its zeros from.
     batch["coords_nm"] = torch.zeros(2, 6, 37, 3)
     feat = OptionalResidueTypeSeqFeat()(batch)

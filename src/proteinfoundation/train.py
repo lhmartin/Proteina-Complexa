@@ -282,7 +282,19 @@ def get_model_n_ckpt_resume(cfg_exp, ckpt_path_store: str) -> tuple[Proteina, st
             raise FileNotFoundError(f"Pre-trained checkpoint not found: {pretrain_ckpt_path}")
         log_info(f"Loading from pre-trained checkpoint path {pretrain_ckpt_path}")
         ckpt = torch.load(pretrain_ckpt_path, map_location="cpu", weights_only=False)
-        state_dict = _splice_pretrained_weights(model.state_dict(), ckpt["state_dict"])
+        # `skip_prefixes` defaults to dropping nn.concat_pair_factory, whose
+        # architecture has changed between versions.  When the shapes DO match,
+        # dropping it leaves a randomly initialised projection -- and under LoRA
+        # that projection is frozen (only lora_* params train), so it would feed
+        # noise into the pair representation for the whole run with nothing to
+        # correct it.  A recipe whose nn config matches its checkpoint should
+        # therefore set `pretrain_splice_skip_prefixes: []`.
+        splice_kwargs = {}
+        skip_prefixes = cfg_exp.get("pretrain_splice_skip_prefixes", None)
+        if skip_prefixes is not None:
+            splice_kwargs["skip_prefixes"] = tuple(skip_prefixes)
+            log_info(f"Splicing pre-trained weights with skip_prefixes={tuple(skip_prefixes)}")
+        state_dict = _splice_pretrained_weights(model.state_dict(), ckpt["state_dict"], **splice_kwargs)
         model.load_state_dict(state_dict, strict=False)
 
     # If not resuming from `last` ckpt training set seed

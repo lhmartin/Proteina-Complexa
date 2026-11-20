@@ -172,8 +172,9 @@ class ResidueTypeSeqFeat(Feature):
         identity is given.  Subclasses override it to supply a strict subset,
         which is how partial sequence conditioning is expressed.
         """
-        if "mask_dict" in batch:
-            return batch["mask_dict"]["residue_type"]  # [b, n] binary
+        mask_dict = batch.get("mask_dict")
+        if mask_dict is not None and "residue_type" in mask_dict:
+            return mask_dict["residue_type"]  # [b, n] binary
         return batch["mask"]  # [b, n] binary
 
     def forward(self, batch):
@@ -192,11 +193,29 @@ class OptionalResidueTypeSeqFeat(ResidueTypeSeqFeat):
 
     If `use_residue_type_feature` not in batch, defaults to False.
 
-    Partial (framework-only) conditioning.  When the batch carries a per-residue
-    mask under one of ``partial_mask_keys``, only those positions have their
-    residue type supplied and every other position reads as unknown.  This is
-    how antibody framework conditioning is expressed: the framework is given,
-    the CDRs are left to the model.
+    Partial (framework-only) conditioning is a SECOND mode, requested by
+    ``use_framework_feature`` and gated on its own flag rather than sharing
+    ``use_residue_type_feature``.  In that mode only the positions in the
+    per-residue mask (one of ``partial_mask_keys``) have their residue type
+    supplied; every other position reads as unknown.  That is how antibody
+    framework conditioning is expressed: the framework is given, the CDRs are
+    left to the model.
+
+    The two modes mean opposite things and must not share a flag.
+    ``use_residue_type_feature`` is set by
+    ``handle_folding_n_inverse_folding`` (``training_handlers.py:213``) as an
+    INVERSE FOLDING augmentation, where the whole sequence is supplied and the
+    model predicts structure from it.  If framework masking rode the same flag,
+    an inverse-folding batch drawn on an antibody example would silently become
+    a framework-only batch -- the augmentation would stop being inverse folding
+    without anything in the logs changing.  So:
+
+        use_framework_feature=True   -> supply the masked subset (framework)
+        use_residue_type_feature=True -> supply every residue (inverse folding)
+        both False                    -> zeros, no sequence conditioning
+
+    ``use_framework_feature`` wins if both are set, and
+    ``handle_framework_cond`` refuses to set both.
 
     The mask is read from a key of its own rather than from
     ``mask_dict["residue_type"]``, which ``ResidueTypeSeqFeat`` also serves as
@@ -225,16 +244,32 @@ class OptionalResidueTypeSeqFeat(ResidueTypeSeqFeat):
     ):
         super().__init__(**kwargs)
         self._has_logged = False
+        self._has_logged_missing_mask = False
         self.framework_dropout_prob = framework_dropout_prob
         self.partial_mask_keys = tuple(partial_mask_keys)
 
-    def known_mask(self, batch):
+    def framework_mask(self, batch):
+        """The per-residue framework mask, or None if the batch carries none."""
         for key in self.partial_mask_keys:
             if batch.get(key) is not None:
                 return batch[key]
             mask_dict = batch.get("mask_dict")
             if mask_dict is not None and key in mask_dict:
                 return mask_dict[key]
+        return None
+
+    def known_mask(self, batch):
+        if batch.get("use_framework_feature", False):
+            mask = self.framework_mask(batch)
+            if mask is not None:
+                return mask
+            if not self._has_logged_missing_mask:
+                logger.warning(
+                    "use_framework_feature is set but no framework mask is in the batch "
+                    f"(looked for {self.partial_mask_keys}); falling back to the full "
+                    "sequence, which is inverse folding, not framework conditioning"
+                )
+                self._has_logged_missing_mask = True
         return super().known_mask(batch)
 
     def _apply_dropout(self, feat, batch):
@@ -246,14 +281,15 @@ class OptionalResidueTypeSeqFeat(ResidueTypeSeqFeat):
         return feat * keep[:, None, None]
 
     def forward(self, batch):
-        if batch.get("use_residue_type_feature", False):  # defaults to False
+        if batch.get("use_framework_feature", False) or batch.get("use_residue_type_feature", False):
             return self._apply_dropout(super().forward(batch), batch)
         else:
             b, n = self.extract_bs_and_n(batch)
             device = self.extract_device(batch)
             if not self._has_logged:
                 logger.warning(
-                    "use_residue_type_feature disabled or not in batch, returning zeros for OptionalResidueTypeSeqFeat"
+                    "use_framework_feature and use_residue_type_feature both disabled or not in "
+                    "batch, returning zeros for OptionalResidueTypeSeqFeat"
                 )
                 self._has_logged = True
             return torch.zeros(b, n, 20, device=device)

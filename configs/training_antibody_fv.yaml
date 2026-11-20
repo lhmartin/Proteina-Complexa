@@ -1,0 +1,133 @@
+# Framework-conditioned LoRA fine-tune on antibody Fv + antigen complexes.
+#
+# Starts from the released binder checkpoint and trains LoRA adapters only.  The
+# framework arrives through the per-residue known-residue channel
+# (`optional_res_type_seq_feat`, gated by `use_framework_feature`), which is
+# already in the pretrained feature set, so this recipe adds NO new parameters:
+# the adapters are the whole trainable surface.
+#
+# The nn config is `local_latents_score_nn_160M_binder`, which is byte-for-byte
+# the feature set `complexa.ckpt` was trained with -- read off the checkpoint's
+# own hyper_parameters.cfg_exp.nn, not assumed.  Do not substitute a motif
+# variant: those drop chain_idx_pair and hotspot_mask_pair, which widens the
+# pair representation and breaks checkpoint compatibility.
+#
+# Validate what this builds before launching:
+#   python script_utils/validate_antibody_config.py
+
+run_name: antibody_fv_framework_lora_r32
+
+hardware:
+  ncpus_per_task_train_: 8
+  ncpus_per_task_prepro_: 8
+  accelerator: gpu
+  ngpus_per_node_: 1
+  nnodes_: 1
+
+defaults:
+  - nn: local_latents_score_nn_160M_binder
+  - generation: validation_local_latents
+  - dataset: unified/antibody_fv
+  - _self_
+
+# Start from the released binder model.  _splice_pretrained_weights zero-pads or
+# truncates resizable linear_out* weights on a shape mismatch, so a mismatch
+# here is silent -- the validation script checks for it instead.
+pretrain_ckpt_path: ./ckpts/complexa.ckpt
+
+# Keep nn.concat_pair_factory, which the splice drops by default.  Its trained
+# weight is (256, 213) and this config builds (256, 213) -- an exact match -- so
+# dropping it would leave a randomly initialised projection that LoRA then
+# freezes, feeding noise into the pair representation for the entire run.  Empty
+# list = skip nothing.
+pretrain_splice_skip_prefixes: []
+
+product_flowmatcher:
+  bb_ca:
+    zero_com_noise: False
+    guidance_enabled: true
+    dim: 3
+  local_latents:
+    zero_com_noise: False
+    guidance_enabled: True
+    dim: null  # set from the autoencoder at load time
+
+autoencoder_ckpt_path: ./ckpts/complexa_ae.ckpt
+
+# Per-sample dropout of the framework conditioning, mirroring
+# hotspot_dropout_prob.  Without it the model only ever sees conditioned batches
+# and cannot be sampled unconditionally; this is also the arm that showed the
+# separated VH/VL geometry, so it is not a formality for the paired case.
+nn:
+  framework_dropout_prob: 0.15
+
+loss:
+  t_distribution:
+    bb_ca:
+      name: mix_unif_beta
+      p1: 1.9
+      p2: 1.0
+      p3: 0.02
+    local_latents:
+      name: mix_unif_beta
+      p1: 1.0
+      p2: 1.5
+      p3: 0.02
+    shared_groups:
+
+force_precision_f32: False
+
+training:
+  n_recycle: 0
+  motif_conditioning: False
+  self_cond: True
+  fold_cond: False
+  target_cond: False
+  mask_T_prob: 0.5
+  mask_A_prob: 0.5
+  mask_C_prob: 0.5
+
+  # Framework conditioning on every batch.  This is the task, not an
+  # augmentation, so it is not sampled with a probability; unconditional batches
+  # come from nn.framework_dropout_prob above, per sample.
+  framework_cond: True
+
+  # Off deliberately.  Inverse folding supplies the WHOLE sequence, which is the
+  # opposite of framework conditioning, and handle_framework_cond stands down on
+  # any batch inverse folding has claimed.  At 0.05 one batch in forty would
+  # train a different task on a few-hundred-example dataset.
+  p_folding_n_inv_folding_iters: 0.0
+
+lora:
+  r: 32               # 10,809,664 adapter params over 182 layers of the 159M
+  lora_alpha: 64.0    # flow model; the frozen autoencoder is excluded because
+  lora_dropout: 0.0   # replace_lora_layers skips requires_grad=False layers
+  train_bias: none
+
+opt:
+  lr: 0.0001
+  max_epochs: 10000000
+  accumulate_grad_batches: 1
+  skip_nan_grad: True
+  grad_and_weight_analysis: False
+  dist_strategy: ddp
+  # A few hundred complexes, so validate often: the failure this run is
+  # watching for (framework recovery falling below 100%) shows up early.
+  val_check_interval: 500
+
+log:
+  wandb_project: pfm_antibody_fv
+  wandb_entity: null
+  log_wandb: True
+  log_every_n_steps: 10
+  checkpoint: True
+  checkpoint_every_n_steps: 1000
+  last_ckpt_every_n_steps: 500
+
+seed: 42
+
+ema:
+  decay: 0.999
+  validate_original_weights: False
+  every_n_steps: 1
+  cpu_offload: False
