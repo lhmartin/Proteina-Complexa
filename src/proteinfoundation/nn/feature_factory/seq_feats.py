@@ -165,13 +165,21 @@ class ResidueTypeSeqFeat(Feature):
     def __init__(self, **kwargs):
         super().__init__(dim=20)
 
+    def known_mask(self, batch):
+        """Per-residue mask of positions whose residue type is supplied.
+
+        For the plain feature this is the padding mask: every real residue's
+        identity is given.  Subclasses override it to supply a strict subset,
+        which is how partial sequence conditioning is expressed.
+        """
+        if "mask_dict" in batch:
+            return batch["mask_dict"]["residue_type"]  # [b, n] binary
+        return batch["mask"]  # [b, n] binary
+
     def forward(self, batch):
         assert "residue_type" in batch, "`residue_type` not in batch, cannot compute ResidueTypeSeqFeat"
         rtype = batch["residue_type"]  # [b, n]
-        if "mask_dict" in batch:
-            rpadmask = batch["mask_dict"]["residue_type"]  # [b, n] binary
-        else:
-            rpadmask = batch["mask"]  # [b, n] binary
+        rpadmask = self.known_mask(batch)  # [b, n] binary
         rtype = rtype * rpadmask  # [b, n], the -1 padding becomes 0
         rtype_onehot = F.one_hot(rtype, num_classes=20)  # [b, n, 20]
         rtype_onehot = rtype_onehot * rpadmask[..., None]  # zero out padding rows just in case
@@ -183,15 +191,63 @@ class OptionalResidueTypeSeqFeat(ResidueTypeSeqFeat):
     If `use_residue_type_feature` in batch and true, adds residue type feature of shape [b, n, 20].
 
     If `use_residue_type_feature` not in batch, defaults to False.
+
+    Partial (framework-only) conditioning.  When the batch carries a per-residue
+    mask under one of ``partial_mask_keys``, only those positions have their
+    residue type supplied and every other position reads as unknown.  This is
+    how antibody framework conditioning is expressed: the framework is given,
+    the CDRs are left to the model.
+
+    The mask is read from a key of its own rather than from
+    ``mask_dict["residue_type"]``, which ``ResidueTypeSeqFeat`` also serves as
+    ``x1_aatype`` inside the autoencoder encoder -- narrowing the shared key
+    would silently hide most of the sequence from the encoder too.  Note that
+    ``structure_collate_fn`` does not build ``mask_dict`` at all, so in training
+    the flat ``framework_residue_mask`` key is the one that applies; the
+    ``mask_dict`` form exists for hand-built batches in the probe scripts.
+
+    Args:
+        framework_dropout_prob: probability, per sample and per step, of
+            dropping the conditioning entirely while training, mirroring
+            ``hotspot_dropout_prob`` in ``InterfaceHotspotTransform``.  Without
+            it the model only ever sees conditioned batches and cannot be
+            sampled unconditionally.  Dropout is applied in ``train()`` mode
+            only, so sampling is deterministic.
+        partial_mask_keys: batch keys to consult, in order, for the per-residue
+            mask.  The first present wins.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(
+        self,
+        framework_dropout_prob: float = 0.0,
+        partial_mask_keys: tuple[str, ...] = ("framework_residue_mask", "framework"),
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self._has_logged = False
+        self.framework_dropout_prob = framework_dropout_prob
+        self.partial_mask_keys = tuple(partial_mask_keys)
+
+    def known_mask(self, batch):
+        for key in self.partial_mask_keys:
+            if batch.get(key) is not None:
+                return batch[key]
+            mask_dict = batch.get("mask_dict")
+            if mask_dict is not None and key in mask_dict:
+                return mask_dict[key]
+        return super().known_mask(batch)
+
+    def _apply_dropout(self, feat, batch):
+        """Zero the whole conditioning for a Bernoulli-sampled subset of samples."""
+        if not self.training or self.framework_dropout_prob <= 0.0:
+            return feat
+        b = feat.shape[0]
+        keep = torch.rand(b, device=feat.device) >= self.framework_dropout_prob
+        return feat * keep[:, None, None]
 
     def forward(self, batch):
         if batch.get("use_residue_type_feature", False):  # defaults to False
-            return super().forward(batch)
+            return self._apply_dropout(super().forward(batch), batch)
         else:
             b, n = self.extract_bs_and_n(batch)
             device = self.extract_device(batch)
