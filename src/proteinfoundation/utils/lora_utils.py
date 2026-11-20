@@ -77,4 +77,4 @@ def replace_lora_layers(module, r, lora_alpha, lora_dropout, exclude_keys=()):
             setattr(module, name, new_layer)
         else:
             # Recursively replace layers in submodules
-            replace_lora_layers(child, r, lora_alpha, lora_dropout)
+            replace_lora_layers(child, r, lora_alpha, lora_dropout, exclude_keys)
