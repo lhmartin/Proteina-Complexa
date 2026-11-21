@@ -433,7 +433,9 @@ def main():
                      (fig_gallery, (RUN, OUT)),
                      (fig_footprint, (RUN, OUT)),
                      (fig_sse_barcode, (RUN, OUT)),
-                     (fig_chain_collision, (OUT,))):
+                     (fig_chain_collision, (OUT,)),
+                     (fig_progress, (RUN, OUT)),
+                     (fig_heldout, (OUT,))):
         try:
             p = fn(*args)
             if p:
@@ -713,6 +715,249 @@ def fig_chain_collision(out, n_h=116, n_l=107, sat=62, offset=500):
              "CA pairs to 3.1 Å with none.",
              fontsize=9, color=INK2, va="top")
     p = os.path.join(out, "chain_index_collision.png")
+    fig.savefig(p, dpi=200)
+    plt.close(fig)
+    return p
+
+
+# -- figure 8: where the project actually stands -------------------------------
+
+# Status colours are reserved and always ship with a label, never colour alone.
+ST_DONE, ST_OPEN, ST_WAIT = "#0ca30c", "#d03b3b", "#fab219"
+
+
+def fig_progress(run, out):
+    """Three questions, and which of them the measurements have answered.
+
+    Deliberately not a success chart.  Two of the three are settled and the
+    third is not, and a figure that showed only the first two would be read as
+    a claim the data does not support: every number here comes from examples
+    the adapters were TRAINED on, so it measures capacity, not design.
+    """
+    s = read_summary(run)
+    exs = sorted({e for e, _ in s})
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.4, 4.6))
+
+    # (a) Can it build a separated Fv?  The measured stages, in order.
+    ax = axes[0]
+    stages = [
+        ("frozen prior\n(chain-index bug)", 1.02, ST_OPEN),
+        ("+ chain-index offset", 3.13, ST_OPEN),
+        ("+ LoRA, 1 complex", 22.83, ST_DONE),
+        ("+ LoRA, 5 complexes", float(np.median([s[(e, "after")]["cent_d"] for e in exs])),
+         ST_DONE),
+    ]
+    y = np.arange(len(stages))[::-1]
+    real_md = float(np.median([s[(e, "real")]["cent_d"] for e in exs]))
+    ax.axvspan(real_md - 1, real_md + 1, color=ST_DONE, alpha=0.10, zorder=0)
+    ax.axvline(real_md, color=INK, lw=1.2, ls=(0, (4, 3)), zorder=1)
+    ax.text(real_md, len(stages) - 0.35, " real Fv", fontsize=8.5, color=INK, va="center")
+    for yi, (lab, v, col) in zip(y, stages):
+        ax.plot([0, v], [yi, yi], color=INK3, lw=1.2, alpha=0.4, zorder=2)
+        ax.plot([v], [yi], "o", ms=10, color=col, mec=SURFACE, mew=1.6, zorder=3)
+        ax.annotate(f"{v:.1f}", (v, yi), textcoords="offset points", xytext=(11, 0),
+                    ha="left", va="center", fontsize=8.5, color=INK,
+                    fontweight="bold")
+    ax.set_yticks(y, [lab for lab, _, _ in stages], fontsize=8.5)
+    ax.set_xlabel("VH–VL centroid distance (Å)")
+    ax.set_xlim(0, 27)
+    ax.set_title("Can it build a separated Fv?", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=34)
+    ax.text(0, 1.035, "SETTLED — on complexes it was trained on",
+            transform=ax.transAxes, fontsize=9, color=ST_DONE, va="bottom",
+            fontweight="bold")
+
+    # (b) Is the thing it builds an immunoglobulin?
+    ax = axes[1]
+    w = 0.34
+    xs = np.arange(len(exs))
+    bef = [s[(e, "before")]["sheet"] for e in exs]
+    aft = [s[(e, "after")]["sheet"] for e in exs]
+    real = [s[(e, "real")]["sheet"] for e in exs]
+    ax.bar(xs - w / 2, bef, w, color=C_VL, label="frozen", zorder=2)
+    ax.bar(xs + w / 2, aft, w, color=C_VH, label="trained", zorder=2)
+    ax.plot(xs, real, "_", ms=18, mew=2.2, color=INK, label="real", zorder=4, lw=0)
+    # A zero-height bar draws nothing, and 1k4c's frozen 0% beta is the single
+    # most informative value in the panel -- it is the helical bundle.
+    for xi, v in zip(xs - w / 2, bef):
+        if v < 1.0:
+            ax.annotate("0%\n(all helix)", (xi, 0), textcoords="offset points",
+                        xytext=(0, 6), ha="center", va="bottom", fontsize=8,
+                        color=C_VL, fontweight="bold")
+    ax.set_xticks(xs, [e.split("_")[0] for e in exs], fontsize=8.5)
+    ax.set_ylabel("β-sheet content (%)")
+    ax.set_ylim(0, 58)
+    ax.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    ax.set_axisbelow(True)
+    ax.set_title("Is it an immunoglobulin fold?", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=34)
+    ax.text(0, 1.035, "SETTLED — per-chain RMSD 0.19–0.43 Å",
+            transform=ax.transAxes, fontsize=9, color=ST_DONE, va="bottom",
+            fontweight="bold")
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=INK2, ncol=3,
+              loc="upper center", bbox_to_anchor=(0.5, -0.14))
+
+    # (c) Does it bind the right place?  It does not, reliably.
+    ax = axes[2]
+    ep = read_epitope(run)
+    recs = [v[0] for (e, ph, sd), v in ep.items() if ph == "after"]
+    if recs:
+        ax.hist(recs, bins=np.arange(-5, 115, 10), color=C_VH, zorder=2,
+                edgecolor=SURFACE, linewidth=1.2)
+        ax.axvline(50, color=INK, lw=1.2, ls=(0, (4, 3)), zorder=3)
+        hit = sum(1 for v in recs if v >= 50)
+        ax.text(0.98, 0.94, f"{hit} of {len(recs)} samples\nrecover half the epitope",
+                transform=ax.transAxes, ha="right", va="top", fontsize=9.5,
+                color=INK, fontweight="bold")
+    ax.set_xlabel("epitope recall (%)")
+    ax.set_ylabel("samples")
+    ax.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    ax.set_axisbelow(True)
+    ax.set_title("Does it bind the right place?", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=34)
+    ax.text(0, 1.035, "OPEN — and no epitope was ever specified",
+            transform=ax.transAxes, fontsize=9, color=ST_OPEN, va="bottom",
+            fontweight="bold")
+
+    fig.suptitle("Where the project stands", x=0.008, y=0.985, ha="left",
+                 fontsize=14, color=INK, fontweight="bold")
+    fig.text(0.008, 0.935,
+             "Every number here is measured on the five complexes the adapters were "
+             "TRAINED on, so it shows capacity, not design. "
+             "Generalisation is the held-out run, which is a separate question.",
+             fontsize=9, color=INK2, va="top")
+    fig.tight_layout(rect=[0, 0, 1, 0.88])
+    p = os.path.join(out, "progress.png")
+    fig.savefig(p, dpi=200)
+    plt.close(fig)
+    return p
+
+
+# -- figures 9-10: the held-out evaluation ------------------------------------
+
+
+def read_eval(eval_dir):
+    """{example_id: {"real": row, "gen": [rows per seed]}} from eval_split."""
+    p = os.path.join(eval_dir, "summary.csv")
+    if not os.path.exists(p):
+        return {}
+    out = {}
+    with open(p) as fh:
+        for r in csv.DictReader(fh):
+            e = r["example_id"]
+            row = {k: (float(v) if v not in ("", None) else float("nan"))
+                   for k, v in r.items() if k not in ("example_id", "phase", "seed")}
+            d = out.setdefault(e, {"real": None, "gen": []})
+            if r["phase"] == "real":
+                d["real"] = row
+            else:
+                d["gen"].append(row)
+    return out
+
+
+def fig_heldout(out, trained_dir=None, baseline_dir=None, split="test"):
+    """The only figure that can speak to design rather than reproduction.
+
+    Reads eval_split output for examples the adapters never saw.  The
+    untrained baseline is plotted beside the trained model wherever it exists,
+    because a held-out number alone says nothing: the question is whether the
+    adapters beat the frozen checkpoint on structures neither has seen.
+    """
+    trained_dir = trained_dir or os.path.join(
+        os.path.dirname(out), f"eval_{split}_trained")
+    baseline_dir = baseline_dir or os.path.join(
+        os.path.dirname(out), f"eval_{split}_untrained")
+    tr, bl = read_eval(trained_dir), read_eval(baseline_dir)
+    if not tr:
+        return None
+
+    exs = sorted(tr)
+    fig, axes = plt.subplots(1, 3, figsize=(13.6, 4.8))
+
+    def med(rows, k):
+        v = [r[k] for r in rows if not np.isnan(r[k])]
+        return float(np.median(v)) if v else float("nan")
+
+    # (a) cent_d error against each example's own real value.
+    ax = axes[0]
+    y = np.arange(len(exs))[::-1]
+    for yi, e in zip(y, exs):
+        real_cd = tr[e]["real"]["cent_d"]
+        t = abs(med(tr[e]["gen"], "cent_d") - real_cd)
+        ax.plot([0, t], [yi, yi], color=INK3, lw=1.2, alpha=0.4, zorder=1)
+        ax.plot([t], [yi], "o", ms=9, color=C_VH, mec=SURFACE, mew=1.5, zorder=3,
+                label="trained" if yi == y[0] else None)
+        if e in bl and bl[e]["real"]:
+            b = abs(med(bl[e]["gen"], "cent_d") - bl[e]["real"]["cent_d"])
+            ax.plot([b], [yi], "o", ms=9, color=C_VL, mec=SURFACE, mew=1.5, zorder=2,
+                    label="frozen checkpoint" if yi == y[0] else None)
+    ax.axvline(2.0, color=INK3, lw=0.9, ls=(0, (4, 3)))
+    ax.set_yticks(y, exs, fontsize=8.5)
+    ax.set_xlabel("|cent_d − real| (Å)")
+    ax.set_title("Held-out VH–VL geometry", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=24)
+    ax.text(0, 1.02, f"{len(exs)} complexes the adapters never saw",
+            transform=ax.transAxes, fontsize=9, color=INK2, va="bottom")
+    ax.grid(True, axis="x", color=INK3, alpha=0.15, lw=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=INK2, loc="lower right")
+
+    # (b) per-chain RMSD and sheet, trained against real.
+    ax = axes[1]
+    rh = [med(tr[e]["gen"], "rmsd_h") for e in exs]
+    rl = [med(tr[e]["gen"], "rmsd_l") for e in exs]
+    xs = np.arange(len(exs))
+    w = 0.34
+    ax.bar(xs - w / 2, rh, w, color=C_VH, label="VH", zorder=2)
+    ax.bar(xs + w / 2, rl, w, color=C_VL, label="VL", zorder=2)
+    ax.axhline(2.0, color=INK, lw=1.1, ls=(0, (4, 3)), zorder=3)
+    ax.text(len(exs) - 0.5, 2.05, "2 Å", fontsize=8.5, color=INK, ha="right", va="bottom")
+    ax.set_xticks(xs, [e.split("_")[0] for e in exs], fontsize=8.5, rotation=45)
+    ax.set_ylabel("per-chain superposed RMSD (Å)")
+    ax.set_title("Held-out fold accuracy", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=24)
+    ax.text(0, 1.02, "against the true VH and VL domains",
+            transform=ax.transAxes, fontsize=9, color=INK2, va="bottom")
+    ax.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=INK2, ncol=2)
+
+    # (c) epitope recall, every held-out sample.
+    ax = axes[2]
+    t_rec = [r["ep_rec"] for e in exs for r in tr[e]["gen"] if not np.isnan(r["ep_rec"])]
+    b_rec = [r["ep_rec"] for e in bl for r in bl[e]["gen"] if not np.isnan(r["ep_rec"])]
+    bins = np.arange(-5, 115, 10)
+    if b_rec:
+        ax.hist(b_rec, bins=bins, color=C_VL, alpha=0.55, zorder=2,
+                edgecolor=SURFACE, linewidth=1.0, label="frozen checkpoint")
+    ax.hist(t_rec, bins=bins, color=C_VH, alpha=0.85, zorder=3,
+            edgecolor=SURFACE, linewidth=1.0, label="trained")
+    ax.axvline(50, color=INK, lw=1.1, ls=(0, (4, 3)), zorder=4)
+    if t_rec:
+        hit = sum(1 for v in t_rec if v >= 50)
+        ax.text(0.98, 0.94, f"trained: {hit} of {len(t_rec)}\nrecover half the epitope",
+                transform=ax.transAxes, ha="right", va="top", fontsize=9.5,
+                color=INK, fontweight="bold")
+    ax.set_xlabel("epitope recall (%)")
+    ax.set_ylabel("held-out samples")
+    ax.set_title("Held-out epitope recovery", fontsize=11.5, color=INK,
+                 fontweight="bold", loc="left", pad=24)
+    ax.text(0, 1.02, "the metric that distinguishes design from reproduction",
+            transform=ax.transAxes, fontsize=9, color=INK2, va="bottom")
+    ax.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, fontsize=8.5, labelcolor=INK2, loc="upper left")
+
+    fig.suptitle(f"Held out: {len(exs)} complexes the model never trained on",
+                 x=0.008, y=0.985, ha="left", fontsize=14, color=INK,
+                 fontweight="bold")
+    fig.text(0.008, 0.935,
+             "Carved by whole antigen homology groups, so no held-out antigen is a "
+             "near-copy of a training one.",
+             fontsize=9, color=INK2, va="top")
+    fig.tight_layout(rect=[0, 0, 1, 0.88])
+    p = os.path.join(out, "heldout.png")
     fig.savefig(p, dpi=200)
     plt.close(fig)
     return p
