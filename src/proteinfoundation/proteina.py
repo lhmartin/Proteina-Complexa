@@ -387,19 +387,33 @@ class Proteina(L.LightningModule):
                 sync_dist=True,
             )
 
-    # dataloader_idx defaults to 0: Lightning passes it only when there is
+    # dataloader_idx needs a default: Lightning passes it only when there is
     # more than one val dataloader, and refuses to run at all when a required
-    # parameter cannot be filled.  The antibody recipe validates on a single
-    # loader, so without the default the run dies at the first validation --
-    # after training has already started.
-    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int = 0):
+    # parameter cannot be filled, so a single-loader recipe dies at its first
+    # validation -- after training has already started.
+    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int = None):
         """Validation step dispatching to length-based generation or data-based loss.
+
+        The two val dataloaders this was written for are 0 = lengths, from
+        which samples are GENERATED, and 1 = real structures, on which the
+        loss is evaluated.  A recipe that supplies only the second gets no
+        index at all, and defaulting that to 0 silently runs generation on
+        real batches: correct-looking, ~200x slower than a training step
+        (measured at ~2 min per example against 0.6 s per step, which is 20
+        hours of validation over a 20k-step run), and not the quantity anyone
+        wanted logged.
+
+        So the batch decides when the index does not: a generation batch
+        carries lengths to build from, a data batch carries coordinates.
 
         Args:
             batch: batch from dataset
             batch_idx: batch index (unused)
-            dataloader_idx: 0 for length dataloader (generation), 1 for data dataloader (loss)
+            dataloader_idx: 0 for length dataloader (generation), 1 for data
+                dataloader (loss), or None to infer from the batch
         """
+        if dataloader_idx is None:
+            dataloader_idx = 1 if "coords_nm" in batch else 0
         if dataloader_idx == 0:
             self.validation_step_lens(batch, batch_idx)
         elif dataloader_idx == 1:
@@ -482,6 +496,18 @@ class Proteina(L.LightningModule):
         # self.on_validation_epoch_end_lens()
 
     def on_validation_epoch_end_data(self):
+        # The per-batch losses were being collected and then discarded, so a
+        # run that validated produced no validation metric at all -- and the
+        # held-out loss is the only thing standing between "the training loss
+        # went down" and "the model generalises".
+        if self.validation_output_data:
+            # On self.device, not CPU: sync_dist reduces across ranks and a
+            # CPU tensor has no backend associated with it outside gloo.
+            vals = torch.tensor(self.validation_output_data, dtype=torch.float32,
+                                device=self.device)
+            self.log("val/loss", vals.mean(), prog_bar=True, sync_dist=True)
+            self.log("val/n_batches", float(len(self.validation_output_data)),
+                     sync_dist=False)
         self.validation_output_data = []
 
     def on_validation_epoch_end_lens(self):
