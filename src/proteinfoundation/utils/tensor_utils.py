@@ -38,9 +38,16 @@ def concat_padded_tensor(
     mask[batch_id_a[mask_a], index_a[mask_a]] = True
     mask[batch_id_b[mask_b], index_b[mask_b]] = True
 
-    x = torch.zeros(bs, n, *a.shape[2:], dtype=a.dtype, device=a.device)
-    x[batch_id_a[mask_a], index_a[mask_a]] = a[mask_a]
-    x[batch_id_b[mask_b], index_b[mask_b]] = b[mask_b]
+    # `a` and `b` can arrive in different dtypes under autocast: one side has
+    # been through a Linear and is bf16, the other has not and is still f32.
+    # Taking a.dtype alone then raises "Index put requires the source and
+    # destination dtypes match" from the second index_put, which is why the
+    # shipped binder recipes set force_precision_f32: True.  Promoting to the
+    # wider of the two is a no-op when they already agree.
+    out_dtype = torch.promote_types(a.dtype, b.dtype)
+    x = torch.zeros(bs, n, *a.shape[2:], dtype=out_dtype, device=a.device)
+    x[batch_id_a[mask_a], index_a[mask_a]] = a[mask_a].to(out_dtype)
+    x[batch_id_b[mask_b], index_b[mask_b]] = b[mask_b].to(out_dtype)
 
     return x, mask
 
