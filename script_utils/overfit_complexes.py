@@ -129,6 +129,71 @@ def write_parquets(src, ids, out_dir):
     return train_p, per_example
 
 
+VIEW_PML = """# {ex}: the real complex, and the design before and after training.
+#   pymol view.pml
+# Chain A is the antigen (given, identical in all three); H and L are designed.
+load real_complex.pdb,          real
+load before_seed0_complex.pdb,  before
+load after_seed0_complex.pdb,   after
+
+hide everything
+show cartoon
+set cartoon_trace_atoms, 1
+set ribbon_trace_atoms, 1
+color grey60,  chain A
+color skyblue, chain H
+color salmon,  chain L
+
+# Designed residues within 8 A of the antigen, so the interface is visible
+# rather than inferred.
+select iface, (chain H+L) within 8 of (chain A)
+show sticks, iface
+color yellow, iface and real
+color orange, iface and before
+color green,  iface and after
+
+# Side by side, in the order they happened.
+translate [-90, 0, 0], object=before
+translate [ 90, 0, 0], object=after
+bg_color white
+set ray_opaque_background, 1
+zoom
+"""
+
+
+def write_run_index(out, ids, ref, before, after, fracs):
+    """A per-example view script, one summary.csv, and a README for the run."""
+    import csv
+
+    for i in ids:
+        with open(os.path.join(out, i, "view.pml"), "w") as fh:
+            fh.write(VIEW_PML.format(ex=i))
+
+    with open(os.path.join(out, "summary.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["example_id", "phase"] + KEYS)
+        for i in ids:
+            for phase, m in (("real", ref[i]), ("before", before[i]), ("after", after[i])):
+                w.writerow([i, phase] + [m[k] for k in KEYS])
+
+    with open(os.path.join(out, "README.md"), "w") as fh:
+        fh.write(f"# Overfit run: {len(ids)} example(s)\n\n"
+                 "One directory per PDB id. Inside each:\n\n"
+                 "| file | what |\n|---|---|\n"
+                 "| `real.pdb` / `real_complex.pdb` | the true Fv, binder alone / with antigen |\n"
+                 "| `before_seed*.pdb` | sampled from the frozen checkpoint |\n"
+                 "| `after_seed*.pdb` | sampled after training |\n"
+                 "| `*_complex.pdb` | same structure plus the antigen as chain A |\n"
+                 "| `view.pml` | `pymol view.pml` loads real / before / after side by side |\n\n"
+                 "`summary.csv` has every metric for every phase. `lora_overfit.pt` is the "
+                 "trained adapters.\n\n"
+                 "## cent_d, the collapse metric (A)\n\n"
+                 "| example | real | before | after | gap closed |\n|---|---|---|---|---|\n")
+        for i, frac in zip(ids, fracs):
+            fh.write(f"| {i} | {ref[i]['cent_d']:.2f} | {before[i]['cent_d']:.2f} | "
+                     f"{after[i]['cent_d']:.2f} | {frac:.0f}% |\n")
+
+
 def kabsch(P, Q):
     Pc, Qc = P - P.mean(0), Q - Q.mean(0)
     V, S, W = np.linalg.svd(Pc.T @ Qc)
@@ -276,7 +341,13 @@ def main():
 
         def metrics(i, c37, aat, tag):
             g = geom[i]
-            path = os.path.join(out, f"{tag}.pdb")
+            # One directory per PDB id, so a single example's real / before /
+            # after sit together and diff by eye.  A flat directory interleaves
+            # five examples x two phases x three seeds x two files = 60 names
+            # sorted by example id rather than by what you want to compare.
+            ex_dir = os.path.join(out, i)
+            os.makedirs(ex_dir, exist_ok=True)
+            path = os.path.join(ex_dir, f"{tag}.pdb")
             write_prot_to_pdb(c37, path, aatype=aat.numpy(), chain_index=g["ci"],
                               no_indexing=True, overwrite=True)
             # A second file with the antigen, for looking at.  The metrics file
@@ -284,7 +355,7 @@ def main():
             # fold the antigen's secondary structure into `sheet`.
             if len(g["ag_c37"]):
                 write_prot_to_pdb(
-                    np.concatenate([c37, g["ag_c37"]]), os.path.join(out, f"{tag}_complex.pdb"),
+                    np.concatenate([c37, g["ag_c37"]]), os.path.join(ex_dir, f"{tag}_complex.pdb"),
                     aatype=np.concatenate([aat.numpy(), g["ag_aat"].numpy()]),
                     chain_index=np.concatenate([g["ci"], np.zeros(len(g["ag_c37"]), dtype=int)]),
                     no_indexing=True, overwrite=True)
@@ -356,7 +427,7 @@ def main():
                 nres = g["n"]
                 c37 = prots["coors"][0].detach().cpu().numpy()[:nres]
                 aat = prots["residue_type"][0].long().cpu()[:nres]
-                m = metrics(i, c37, aat, f"{i}_{tag}_seed{seed}")
+                m = metrics(i, c37, aat, f"{tag}_seed{seed}")
                 rows.append(m)
                 print(line(f"{i} {tag} s{seed}", m))
             med = median_of(rows)
@@ -377,7 +448,7 @@ def main():
             # complexes, `coords` gives 0 contacts at 149 A or 373 at 0.24 A,
             # where coords_nm gives 19-36 contacts at 4.2-4.9 A.
             ref[i] = metrics(i, conds[i]["coords_nm"][0][:g["n"]].cpu().numpy() * 10.0,
-                             g["seq_true"], f"{i}_ref_TRUE")
+                             g["seq_true"], "real")
             print(line(f"{i} real", ref[i]))
             exp.summary({f"real/{i}/{k}": v for k, v in ref[i].items()})
 
@@ -466,6 +537,7 @@ def main():
                      "worst_gap_closed_pct": float(np.nanmin(fracs)),
                      "spread_gap_closed_pct": float(np.nanmax(fracs) - np.nanmin(fracs))})
         exp.summary({f"after_median/{k}": v for k, v in med_after.items()})
+        write_run_index(out, ids, ref, before, after, fracs)
         exp.artifact_dir(f"overfit_{run_slug}_pdbs", out)
 
         if len(ids) > 1:
