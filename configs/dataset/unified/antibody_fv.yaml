@@ -68,6 +68,17 @@ datamodule:
       verify_identity: true
       require_match: true
 
+    # Offset residue_pdb_idx per chain.  Stage 6 renumbers every chain from 1,
+    # so rel_seq_sep -- which bins residue_pdb_idx[i] - residue_pdb_idx[j] with
+    # no chain term -- reports a separation of ZERO between VH residue i and VL
+    # residue i.  Measured on 1a2y: without the offset the two domains come out
+    # 1.3 A apart with 107 clashing CA pairs; with it, 3.4 A and 1 clash.
+    # Must run AFTER FrameworkSidecarTransform, which keys the sidecar join on
+    # the original residue_pdb_idx, and before the crop, which subsets rather
+    # than recomputes.
+    - _target_: proteinfoundation.datasets.antibody_transforms.ChainIndexOffsetTransform
+      offset: 500
+
     # The Fv arrives whole; only the antigen is cropped.  CroppingTransform2
     # adopts a single chain as the binder, which would keep VH or VL but not
     # both.

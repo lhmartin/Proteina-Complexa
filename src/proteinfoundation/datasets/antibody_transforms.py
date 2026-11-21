@@ -385,3 +385,50 @@ class AntibodyCroppingTransform(CroppingTransform2):
         selected[keep_target] = True
         # Sorted so that chain order and contiguity are preserved.
         return self._crop_graph(graph, residue_idxs[selected])
+
+
+class ChainIndexOffsetTransform(BaseTransform):
+    """Offset ``residue_pdb_idx`` per chain so sequence separation is not a lie.
+
+    ``SequenceSeparationPairFeat`` (``pair_feats.py:67``) bins
+    ``residue_pdb_idx[i] - residue_pdb_idx[j]`` with no chain term, and stage 6
+    renumbers every chain from 1 (measured on 1a2y_B_A: H 1-116, L 1-107,
+    A 1-129).  Without an offset the feature therefore reports a separation of
+    ZERO between VH residue i and VL residue i -- the same bin as the diagonal,
+    i.e. "these are the same residue".
+
+    Measured consequence, 8 seeds per arm on 1a2y: with the offset the two
+    domains come out 3.4 A apart with 1 clashing CA pair; without it, 1.3 A
+    apart with 107 clashing pairs, and per-chain RMSD degrades from 5.6 A to
+    17.0 A.  The model builds the two chains as one.
+
+    ``offset`` must exceed ``seq_sep_dim / 2 - 1`` (62 for the shipped 127-bin
+    feature) so that every inter-chain pair lands in the saturated end bin,
+    which is where the model already reads "different molecule".  Larger values
+    are equivalent, not stronger.
+
+    Applied before cropping and before the target split, so the offsets ride
+    through both: ``_crop_graph`` subsets rather than recomputes, and
+    ``target_pdb_idx`` is derived from ``residue_pdb_idx`` later, which puts the
+    antigen in a band of its own for free.
+    """
+
+    def __init__(self, offset: int = 500, min_offset: int = 63):
+        if offset < min_offset:
+            raise ValueError(
+                f"offset={offset} does not exceed the sequence-separation "
+                f"saturation point ({min_offset - 1}); inter-chain pairs would "
+                "land in a real bin and read as a genuine separation")
+        self.offset = offset
+
+    def __call__(self, graph: Data) -> Data:
+        if not hasattr(graph, "residue_pdb_idx"):
+            raise ValueError("residue_pdb_idx not found; nothing to offset")
+        if not hasattr(graph, "chains"):
+            raise ValueError("chains not found; cannot tell the chains apart")
+        chains = graph.chains.long()
+        # Dense rank, so a gap in the chain encoding does not scale the offset.
+        order = torch.unique(chains, sorted=True)
+        rank = torch.searchsorted(order, chains)
+        graph.residue_pdb_idx = graph.residue_pdb_idx + rank.to(graph.residue_pdb_idx.dtype) * self.offset
+        return graph
