@@ -43,6 +43,16 @@ Metrics, all on the generated binder:
              score identically on every other metric.
     ag_cl    binder-to-antigen CA pairs under 3.5 A (interpenetration)
     ag_d     closest binder-to-antigen approach, against the real complex's
+    ep_n     how many antigen residues the binder touches at all
+    ep_rec   percent of the REAL epitope's residues this design also touches.
+             ag_ct counts contacts and cannot tell a correct pose from a
+             wrong one: measured on 1bj1, two of three seeds matched the real
+             contact count to within 2 while sharing ZERO epitope residues --
+             docked, with the right contact area, on the opposite face.  This
+             is the metric that catches that; ag_ct alone called it a success.
+    ep_pre   percent of the touched residues that are in the real epitope.
+             High ep_pre with low ep_rec is the right face engaged too
+             shallowly, which is a different failure from a wrong face.
     fw       framework sequence recovery over the supplied positions
 
 PDBs are written twice: `<tag>.pdb` is the binder alone, which is what the
@@ -89,7 +99,7 @@ WORKERS = int(os.environ.get("OF_WORKERS", "4"))
 TAG = os.environ.get("OF_TAG", "")
 SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
 KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l",
-        "ag_ct", "ag_cl", "ag_d", "fw"]
+        "ag_ct", "ag_cl", "ag_d", "ep_n", "ep_rec", "ep_pre", "fw"]
 
 
 def select_ids(src):
@@ -185,7 +195,7 @@ zoom
 """
 
 
-def write_run_index(out, ids, ref, before, after, fracs):
+def write_run_index(out, ids, ref, before, after, fracs, seed_rows=None):
     """A per-example view script, one summary.csv, and a README for the run."""
     import csv
 
@@ -216,6 +226,48 @@ def write_run_index(out, ids, ref, before, after, fracs):
         for i, frac in zip(ids, fracs):
             fh.write(f"| {i} | {ref[i]['cent_d']:.2f} | {before[i]['cent_d']:.2f} | "
                      f"{after[i]['cent_d']:.2f} | {frac:.0f}% |\n")
+
+        if seed_rows:
+            # Per seed, because this metric is bimodal and a median of three
+            # seeds reports one of the two modes as if it were the result.
+            fh.write("\n## Epitope recovery\n\n"
+                     "Percent of the real epitope's residues the design also touches, "
+                     "one column per seed. `ag_ct` cannot substitute for this: a design "
+                     "can match the real contact count exactly while sharing no epitope "
+                     "residues at all, which is a correct interface area on the wrong "
+                     "face.\n\n"
+                     "| example | real epitope | after, per seed | contacts after (real) |\n"
+                     "|---|---|---|---|\n")
+            for i in ids:
+                rec = " / ".join(f"{r['ep_rec']:.0f}%" for r in seed_rows[(i, "after")])
+                fh.write(f"| {i} | {ref[i]['ep_n']} residues | {rec} | "
+                         f"{after[i]['ag_ct']} ({ref[i]['ag_ct']}) |\n")
+
+
+def epitope_of(agd, cut=8.0):
+    """Antigen residue indices within `cut` A of any binder CA.
+
+    `agd` is the (binder, antigen) CA distance matrix.  The antigen is
+    conditioning and is byte-identical across every phase of an example, so
+    these indices are directly comparable between the real and generated
+    complexes -- that is what makes an epitope comparison meaningful at all.
+    """
+    return set(np.flatnonzero((agd < cut).any(axis=0)).tolist())
+
+
+def epitope_overlap(touched, true_ep):
+    """(recall, precision) percentages of `touched` against the real epitope.
+
+    Separate numbers because they fail differently.  Low recall with high
+    precision is the right face engaged too shallowly; low both is the wrong
+    face entirely, which `ag_ct` reports as a success whenever the contact
+    count happens to match.
+    """
+    if not true_ep:
+        return float("nan"), float("nan")
+    shared = len(touched & true_ep)
+    return (shared / len(true_ep) * 100,
+            shared / len(touched) * 100 if touched else float("nan"))
 
 
 def kabsch(P, Q):
@@ -397,9 +449,16 @@ def main():
             if len(g["ag_ca"]):
                 agd = np.linalg.norm(ca[:, None] - g["ag_ca"][None, :], axis=-1)
                 ag_ct, ag_cl, ag_d = int((agd < 8.0).sum()), int((agd < 3.5).sum()), float(agd.min())
+                touched = epitope_of(agd)
             else:
                 ag_ct = ag_cl = 0
                 ag_d = float("nan")
+                touched = set()
+            # The real complex defines the epitope, and it is scored first, so
+            # by the time a generated sample arrives the target set is known.
+            if tag == "real":
+                g["epitope"] = touched
+            ep_rec, ep_pre = epitope_overlap(touched, g.get("epitope"))
             return {
                 "cent_d": float(np.linalg.norm(ca_h.mean(0) - ca_l.mean(0))),
                 "hl_ct": int((inter < 8.0).sum()),
@@ -417,8 +476,17 @@ def main():
                 "ag_ct": ag_ct,
                 "ag_cl": ag_cl,
                 "ag_d": ag_d,
+                "ep_n": len(touched),
+                "ep_rec": ep_rec,
+                "ep_pre": ep_pre,
                 "fw": float((aat[g["fw"]] == g["seq_true"][g["fw"]]).float().mean()) * 100,
             }
+
+        # Per-seed rows, kept because the median hides the failure that
+        # matters: epitope recall is bimodal (right face or wrong face,
+        # nothing between), so a median of 0/0/100 reports 0 and a median of
+        # 0/100/100 reports 100, neither of which is what happened.
+        seed_rows = {}
 
         def sample(i, tag):
             """Sample example i from its fixed conditioning batch, model as it stands."""
@@ -454,6 +522,7 @@ def main():
                 m = metrics(i, c37, aat, f"{tag}_seed{seed}")
                 rows.append(m)
                 print(line(f"{i} {tag} s{seed}", m))
+            seed_rows[(i, tag)] = rows
             med = median_of(rows)
             print(line(f"{i} {tag} MEDIAN", med))
             exp.summary({f"{tag}/{i}/{k}": v for k, v in med.items()})
@@ -536,7 +605,11 @@ def main():
             fracs.append(frac)
             rows.append([i, ref[i]["cent_d"], before[i]["cent_d"], after[i]["cent_d"], frac,
                          before[i]["sheet"], after[i]["sheet"], ref[i]["sheet"],
-                         after[i]["clash"], after[i]["rmsd_h"], after[i]["rmsd_l"], after[i]["fw"]])
+                         after[i]["clash"], after[i]["rmsd_h"], after[i]["rmsd_l"], after[i]["fw"],
+                         ref[i]["ep_n"], after[i]["ag_ct"], ref[i]["ag_ct"],
+                         min(r["ep_rec"] for r in seed_rows[(i, "after")]),
+                         max(r["ep_rec"] for r in seed_rows[(i, "after")]),
+                         after[i]["ep_pre"]])
             print(f"\n{i}")
             print(f"  cent_d: {before[i]['cent_d']:.2f} -> {after[i]['cent_d']:.2f} A "
                   f"(real {ref[i]['cent_d']:.2f}); closed {frac:.0f}% of the gap")
@@ -547,13 +620,22 @@ def main():
             print(f"  ag:     contacts {before[i]['ag_ct']} -> {after[i]['ag_ct']} "
                   f"(real {ref[i]['ag_ct']}), closest {before[i]['ag_d']:.2f} -> "
                   f"{after[i]['ag_d']:.2f} A (real {ref[i]['ag_d']:.2f})")
+            # Per seed, not the median: contacts above can match the real
+            # complex while every one of them lands on the wrong face.
+            ep_b = [f"{r['ep_rec']:.0f}%" for r in seed_rows[(i, "before")]]
+            ep_a = [f"{r['ep_rec']:.0f}%" for r in seed_rows[(i, "after")]]
+            print(f"  epitope: {'/'.join(ep_b)} -> {'/'.join(ep_a)} of the real "
+                  f"epitope's {ref[i]['ep_n']} residues, per seed "
+                  f"(precision after {after[i]['ep_pre']:.0f}%)")
             print(f"  fw:     {before[i]['fw']:.1f} -> {after[i]['fw']:.1f} %")
             exp.summary({f"gap_closed_pct/{i}": frac})
 
         exp.table("per_example", rows, columns=[
             "example_id", "real_cent_d", "before_cent_d", "after_cent_d", "gap_closed_pct",
             "before_sheet", "after_sheet", "real_sheet", "after_clash",
-            "after_rmsd_h", "after_rmsd_l", "after_fw"])
+            "after_rmsd_h", "after_rmsd_l", "after_fw",
+            "real_epitope_n", "after_ag_ct", "real_ag_ct",
+            "after_ep_rec_min", "after_ep_rec_max", "after_ep_pre"])
 
         med_frac = float(np.nanmedian(fracs))
         med_after = median_of([after[i] for i in ids])
@@ -561,7 +643,23 @@ def main():
                      "worst_gap_closed_pct": float(np.nanmin(fracs)),
                      "spread_gap_closed_pct": float(np.nanmax(fracs) - np.nanmin(fracs))})
         exp.summary({f"after_median/{k}": v for k, v in med_after.items()})
-        write_run_index(out, ids, ref, before, after, fracs)
+        # Epitope recall is reported across every (example, seed) rather than
+        # as a median of medians.  A run where each example has one good seed
+        # and two bad ones is NOT a run that recovers epitopes, and a median
+        # per example would score it as if it were.
+        all_rec = [r["ep_rec"] for i in ids for r in seed_rows[(i, "after")]]
+        if all_rec and not np.isnan(all_rec).all():
+            hit = sum(1 for v in all_rec if v >= 50)
+            print(f"\nepitope recall across {len(all_rec)} (example, seed) samples: "
+                  f"median {np.nanmedian(all_rec):.0f}%, min {np.nanmin(all_rec):.0f}%, "
+                  f"max {np.nanmax(all_rec):.0f}%; {hit}/{len(all_rec)} samples recover "
+                  "at least half the real epitope")
+            exp.summary({"epitope/median_recall_pct": float(np.nanmedian(all_rec)),
+                         "epitope/min_recall_pct": float(np.nanmin(all_rec)),
+                         "epitope/max_recall_pct": float(np.nanmax(all_rec)),
+                         "epitope/samples_recovering_half": hit,
+                         "epitope/samples_total": len(all_rec)})
+        write_run_index(out, ids, ref, before, after, fracs, seed_rows)
         exp.artifact_dir(f"overfit_{run_slug}_pdbs", out)
 
         if len(ids) > 1:
