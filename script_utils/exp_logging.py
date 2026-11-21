@@ -54,8 +54,29 @@ class ExpRun:
         except Exception as exc:  # pragma: no cover - import-time environment
             self._why_off = f"wandb import failed ({exc})"
             return
-        if not (os.environ.get("WANDB_API_KEY") or os.path.exists(os.path.expanduser("~/.netrc"))):
-            self._why_off = "no WANDB_API_KEY and no ~/.netrc"
+        # .env ships a placeholder WANDB_API_KEY, and importing proteinfoundation
+        # calls load_dotenv (train.py:374), which injects it into the process
+        # environment where it OVERRIDES a perfectly good ~/.netrc credential.
+        # wandb then refuses with "API key must have 40+ characters".  A key
+        # that cannot be real is worse than no key, so drop it and let wandb
+        # fall back to netrc.
+        key = os.environ.get("WANDB_API_KEY", "")
+        if key and len(key) < 40:
+            os.environ.pop("WANDB_API_KEY", None)
+            print("wandb: ignoring the placeholder WANDB_API_KEY in .env "
+                  f"({len(key)} chars, needs 40+); falling back to ~/.netrc")
+            key = ""
+        # Same for WANDB_ENTITY, whose placeholder is literally
+        # "YOUR_WANDB_ENTITY".  wandb accepts it at init and then fails the
+        # upload with "entity YOUR_WANDB_ENTITY not found", which costs the run.
+        ent = os.environ.get("WANDB_ENTITY", "")
+        if ent.startswith("YOUR_") or ent.upper() in ("CHANGEME", "TODO", "NONE", "NULL"):
+            os.environ.pop("WANDB_ENTITY", None)
+            print(f"wandb: ignoring the placeholder WANDB_ENTITY in .env ({ent}); "
+                  "using the account default")
+
+        if not (key or os.path.exists(os.path.expanduser("~/.netrc"))):
+            self._why_off = "no usable WANDB_API_KEY and no ~/.netrc"
             return
 
         try:
