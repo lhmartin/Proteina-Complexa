@@ -787,6 +787,11 @@ class CroppingTransform2(BaseTransform):
         if hasattr(graph, "chain_names"):
             graph["chain_names"] = [graph["chain_names"][i] for i in torch.unique_consecutive(graph.chains)]
 
+        # num_nodes is not derived from the tensors, so a crop leaves it at the
+        # pre-crop count and structure_collate_fn then sizes the binder padding
+        # mask from a length the graph no longer has.
+        graph.num_nodes = int(graph.coords.size(0))
+
         return graph
 
 
@@ -1177,6 +1182,11 @@ class CroppingTransform2Ligand(BaseTransform):
         if hasattr(graph, "chain_names"):
             graph["chain_names"] = [graph["chain_names"][i] for i in torch.unique_consecutive(graph.chains)]
 
+        # num_nodes is not derived from the tensors, so a crop leaves it at the
+        # pre-crop count and structure_collate_fn then sizes the binder padding
+        # mask from a length the graph no longer has.
+        graph.num_nodes = int(graph.coords.size(0))
+
         return graph
 
 
@@ -1408,6 +1418,11 @@ class CroppingTransform(BaseTransform):
                 graph[key] = [value[i] for i in crop_idxs]
         if hasattr(graph, "chain_names"):
             graph["chain_names"] = [graph["chain_names"][i] for i in torch.unique_consecutive(graph.chains)]
+
+        # num_nodes is not derived from the tensors, so a crop leaves it at the
+        # pre-crop count and structure_collate_fn then sizes the binder padding
+        # mask from a length the graph no longer has.
+        graph.num_nodes = int(graph.coords.size(0))
 
         return graph
 
@@ -2620,6 +2635,17 @@ class FilterTargetResiduesTransform(BaseTransform):
         graph.binder_residue_count = binder_residue_mask.sum().item()
         graph.target_residue_count = target_residue_mask.sum().item()
 
+        # num_nodes is set once at construction from the WHOLE structure
+        # (structure_data.py:201) and is not derived from the tensors, so after
+        # filtering it still reports the pre-filter count.  structure_collate_fn
+        # builds the binder padding mask and pad size from it
+        # (structure_data.py:620), so a stale value makes `mask` mark padding
+        # positions as real residues: measured on 9q7b_G_I, 228 binder residues
+        # reported as 1047 real, with the pad size set to 1111.  Every feature
+        # multiplies by that mask, so those positions enter the loss as
+        # residues to design.
+        graph.num_nodes = int(graph.binder_residue_count)
+
         # Remove full-complex masks - they served their purpose and would cause
         # shape mismatches in collate (neither binder-sized nor target-sized)
         if hasattr(graph, "target_residue_mask"):
@@ -2948,6 +2974,11 @@ class SyntheticCroppingTransform(BaseTransform):
         if hasattr(graph, "chain_names"):
             graph["chain_names"] = [graph["chain_names"][i] for i in torch.unique_consecutive(graph.chains)]
 
+        # num_nodes is not derived from the tensors, so a crop leaves it at the
+        # pre-crop count and structure_collate_fn then sizes the binder padding
+        # mask from a length the graph no longer has.
+        graph.num_nodes = int(graph.coords.size(0))
+
         return graph
 
 
@@ -3268,6 +3299,11 @@ class RefoldedCroppingTransform(BaseTransform):
                 graph[key] = [value[i] for i in crop_idxs]
         if hasattr(graph, "chain_names"):
             graph["chain_names"] = [graph["chain_names"][i] for i in torch.unique_consecutive(graph.chains)]
+
+        # num_nodes is not derived from the tensors, so a crop leaves it at the
+        # pre-crop count and structure_collate_fn then sizes the binder padding
+        # mask from a length the graph no longer has.
+        graph.num_nodes = int(graph.coords.size(0))
 
         return graph
 
