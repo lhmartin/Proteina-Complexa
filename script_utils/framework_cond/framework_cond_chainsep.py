@@ -94,11 +94,17 @@ PDB = os.path.join(PDB_DIR, _pdb)
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out", f"chainsep_{COMPLEX}")
 
 # offset must exceed seq_sep_dim/2 - 1 = 62 to saturate the end bin
+# (name, VL index offset, split `chains`, supply the framework)
+# E and F complete the cube: the framework-off arms show that the separated
+# two-domain geometry is in the pretrained prior, and whether the index offset
+# is what unlocks it or whether the framework channel alone suppresses it.
 ARMS = [
-    ("A_off500_ch01", 500, True),
-    ("B_off0_ch01", 0, True),
-    ("C_off500_ch00", 500, False),
-    ("D_off0_ch00", 0, False),
+    ("A_off500_ch01", 500, True, True),
+    ("B_off0_ch01", 0, True, True),
+    ("C_off500_ch00", 500, False, True),
+    ("D_off0_ch00", 0, False, True),
+    ("E_off500_nofw", 500, True, False),
+    ("F_off0_nofw", 0, True, False),
 ]
 
 KEYS = ["rmsd_h", "rmsd_l", "rmsd_fv", "rg_h", "rg_l", "cent_d", "hl_ct",
@@ -242,7 +248,7 @@ def main():
     rows = []
 
     t0 = time.time()
-    for arm, offset, split_chains in ARMS:
+    for arm, offset, split_chains, use_fw in ARMS:
         idx = torch.cat([torch.arange(1, n_h + 1),
                          torch.arange(1, n_l + 1) + offset]).float()
         chains = (torch.cat([torch.zeros(n_h, dtype=torch.long),
@@ -263,7 +269,7 @@ def main():
                     "nsamples": 1, "nres": n, "batch_size": 1,
                     "residue_type": b(seq_true),
                     "mask_dict": {"framework": b(fw)},
-                    "use_residue_type_feature": True,
+                    "use_framework_feature": use_fw,
                     "use_ca_coors_nm_feature": False,
                 }
                 torch.manual_seed(seed)
@@ -296,7 +302,7 @@ def main():
 
     print(f"\n=== median over {N_SAMPLES} seeds ===")
     print("  reference (real): " + "  ".join(f"{k} {rr[k]:.2f}" for k in KEYS))
-    for arm, _, _ in ARMS:
+    for arm, _, _, _ in ARMS:
         summarise(rows, arm)
     print(f"\ncsv: {csv_path}\npdbs: {OUT}")
 
