@@ -113,8 +113,32 @@ def select_ids(src):
 
 
 def write_parquets(src, ids, out_dir):
-    """A combined training parquet, plus one per example for conditioning."""
+    """A combined training parquet, plus one per example for conditioning.
+
+    The structures are first copied into the run's own directory and the `path`
+    column repointed at the copies.  A stage-6 rebuild rewrites every CIF in
+    data/abdata/structures in place, and a run reading them at that moment dies
+    -- `structure_collate_fn` raises "All samples in batch failed to load" as
+    soon as every sample in a batch fails, which at batch_size 1 means any
+    single missing file.  One such rebuild killed a 4000-step run at step 2000.
+    Copying also makes the run reproducible afterwards: the inputs it used stay
+    beside its outputs even once the live dataset has moved on.
+    """
+    import shutil
+
     rows = pd.concat([src[src.example_id == i] for i in ids], ignore_index=True)
+    snap = os.path.join(out_dir, "inputs")
+    os.makedirs(snap, exist_ok=True)
+    for n, r in rows.iterrows():
+        dst = os.path.join(snap, os.path.basename(r.path))
+        if not os.path.exists(dst):
+            shutil.copy2(r.path, dst)
+        rows.at[n, "path"] = dst
+    src = src.copy()
+    for i in ids:
+        p = rows.loc[rows.example_id == i, "path"].iloc[0]
+        src.loc[src.example_id == i, "path"] = p
+    print(f"inputs copied to {snap} (a dataset rebuild mid-run cannot disturb them)")
     train_p = os.path.join(SPLIT_DIR, f"overfit_{len(ids)}ex{('_' + TAG) if TAG else ''}.parquet")
     pd.concat([rows] * REPEAT, ignore_index=True).to_parquet(train_p, index=False)
     per_example = {}
