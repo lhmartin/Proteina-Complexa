@@ -67,6 +67,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ab_numbering import imgt_masks  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from script_utils.exp_logging import ExpRun  # noqa: E402
+
 from proteinfoundation.datasets.structure_data import atomarray_to_atom37  # noqa: E402
 from proteinfoundation.proteina import Proteina  # noqa: E402
 from proteinfoundation.utils.pdb_utils import write_prot_to_pdb  # noqa: E402
@@ -157,6 +160,18 @@ def summarise(rows, arm):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    # One wandb run per invocation; the arms are a single experiment, so they
+    # share it and are separated by the `arm` column rather than by run.
+    exp = ExpRun(
+        name=f"chainsep_{COMPLEX}",
+        group="chainsep",
+        tags=["chainsep", COMPLEX],
+        notes="Which input channel carries VH/VL separation: index offset, chains, framework.",
+        config={"complex": COMPLEX, "n_samples": N_SAMPLES, "nsteps": NSTEPS,
+                "arms": [a[0] for a in ARMS],
+                "hotspot_cutoff": HOTSPOT_CUTOFF},
+    )
+    exp.__enter__()
     vh_c, vh_cm, vh_rt = to_atom37(VH_CHAIN, VH_N, "vh")
     vl_c, vl_cm, vl_rt = to_atom37(VL_CHAIN, VL_N, "vl")
     ag_c, ag_cm, ag_rt = to_atom37(AG_CHAIN, None, "ag", id_range=AG_RANGE)
@@ -293,6 +308,7 @@ def main():
                 continue
             rows.append({"arm": arm, "seed": seed, **m})
             wr.writerow(rows[-1])
+            exp.log({f"{arm}/{k}": float(m[k]) for k in KEYS} | {f"{arm}/seed": seed})
             fh.flush()
             print(f"  {arm:16s} seed {seed:2d}  rmsd_h {m['rmsd_h']:5.2f} rmsd_l {m['rmsd_l']:5.2f}"
                   f"  rg {m['rg_h']:5.2f}/{m['rg_l']:5.2f}  cent_d {m['cent_d']:6.2f}"
@@ -304,7 +320,26 @@ def main():
     print("  reference (real): " + "  ".join(f"{k} {rr[k]:.2f}" for k in KEYS))
     for arm, _, _, _ in ARMS:
         summarise(rows, arm)
+
+    # The medians are what the doc quotes, so they go in the summary where the
+    # wandb run table can sort on them; every sample goes in the table.
+    exp.summary({f"real/{k}": float(rr[k]) for k in KEYS})
+    for arm, offset, split_chains, use_fw in ARMS:
+        sel = [r for r in rows if r["arm"] == arm]
+        if not sel:
+            continue
+        for k in KEYS:
+            v = np.array([r[k] for r in sel], dtype=float)
+            v = v[~np.isnan(v)]
+            if len(v):
+                exp.summary({f"{arm}/median/{k}": float(np.median(v))})
+        exp.summary({f"{arm}/n": len(sel), f"{arm}/offset": offset,
+                     f"{arm}/split_chains": split_chains, f"{arm}/use_framework": use_fw})
+    exp.table("samples", [[r["arm"], r["seed"]] + [r[k] for k in KEYS] for r in rows],
+              columns=["arm", "seed"] + KEYS)
+    exp.artifact_dir(f"chainsep_{COMPLEX}_pdbs", OUT)
     print(f"\ncsv: {csv_path}\npdbs: {OUT}")
+    exp.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

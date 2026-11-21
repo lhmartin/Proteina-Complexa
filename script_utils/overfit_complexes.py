@@ -1,0 +1,436 @@
+"""Overfit the LoRA adapters on N complexes: do they learn to separate VH from VL?
+
+This is the decisive test for the two-chain collapse.  The six-arm ablation
+showed that no configuration of the frozen checkpoint produces both an Ig fold
+and a correct VH/VL arrangement: framework-on gets the fold right (37% sheet)
+and stacks the domains (centroid 3.4 A against 22.8 A real), framework-off gets
+the arrangement right (19.0 A) and builds helical bundles instead (4% sheet).
+The separated beta-sandwich arrangement appears in no arm, so it is not a
+suppressed mode waiting to be unlocked.
+
+What an overfit answers that the ablation cannot: whether gradient descent
+through the LoRA adapters can REACH that arrangement at all.  If 10.8M adapter
+parameters cannot place two domains correctly when shown the same answers
+hundreds of times, they will not do it from 104 paired examples, and stage 3
+needs a mechanism rather than more data.
+
+N = 1 answers reachability and nothing else: one answer memorised says the
+geometry is representable.  N > 1 trains ONE adapter set on several complexes
+at once and scores each separately, which asks a different and harder question
+-- whether the adapters can hold several distinct Fvs, or whether they trade
+one off against another.  A per-example spread that stays tight is the first
+evidence of anything beyond memorisation; one example reaching 22 A while the
+others stay collapsed is capacity being spent on whichever example the sampler
+favoured.
+
+Method.  Each complex is trained on itself, all in one run, one shared adapter
+set.  Per example, the same conditioning batch is sampled BEFORE and AFTER
+training, so the only variable is the adapter weights; the "before" sample is
+the frozen checkpoint, since zero-initialised lora_B makes the untrained
+adapters an exact no-op.  Conditioning comes from the real dataloader, not a
+hand-built batch, so what is sampled is what was trained on.
+
+Metrics, all on the generated binder:
+    cent_d   VH-to-VL centroid distance.  The collapse metric.
+    hl_ct    inter-chain CA contacts under 8 A (a real interface is ~37)
+    clash    inter-chain CA pairs under 3.5 A (fusion, not packing)
+    sheet    percent beta, which is what distinguishes an Ig fold from a
+             helical bundle of the same size
+    rmsd_h/l per-chain superposed RMSD to the true domains
+    fw       framework sequence recovery over the supplied positions
+
+Run from the repository root, with .env sourced:
+    .venv/bin/python script_utils/overfit_complexes.py                  # 1a2y alone
+    OF_N=5 .venv/bin/python script_utils/overfit_complexes.py           # 5 paired Fvs
+    OF_IDS=1a2y_B_A,1bj1_H_L OF_STEPS=1500 .venv/bin/python script_utils/overfit_complexes.py
+
+Environment knobs: OF_IDS (comma list), OF_N (take the first N paired_fv ids),
+OF_STEPS, OF_LR, OF_SEEDS, OF_SAMPLE_STEPS, OF_REPEAT, OF_WORKERS, OF_TAG,
+EXP_WANDB=0 to disable logging.
+"""
+
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from script_utils.exp_logging import ExpRun  # noqa: E402
+
+IDS_ENV = os.environ.get("OF_IDS", "") or os.environ.get("OF_ID", "")
+N_EXAMPLES = int(os.environ.get("OF_N", "0"))
+DEFAULT_ID = "1a2y_B_A"
+STEPS = int(os.environ.get("OF_STEPS", "800"))
+LR = float(os.environ.get("OF_LR", "2e-4"))
+NSTEPS_SAMPLE = int(os.environ.get("OF_SAMPLE_STEPS", "400"))
+N_SEEDS = int(os.environ.get("OF_SEEDS", "3"))
+# Each row is repeated so that one epoch is many steps.  With a tiny parquet
+# every step is its own epoch, and Lightning re-creates the dataset each time:
+# the CIF is re-parsed per step on the main process and the GPU sits at 0%
+# waiting for it.  Repeating amortises the epoch boundary and lets worker
+# processes parse ahead of the GPU.
+REPEAT = int(os.environ.get("OF_REPEAT", "64"))
+WORKERS = int(os.environ.get("OF_WORKERS", "4"))
+# OF_TAG keeps runs of the same examples side by side instead of overwriting the
+# previous one's PDBs -- the comparison between two dataset configurations is
+# the whole point of running it twice.
+TAG = os.environ.get("OF_TAG", "")
+SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
+KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l", "fw"]
+
+
+def select_ids(src):
+    """Which complexes to train on, deterministically."""
+    if IDS_ENV:
+        ids = [x.strip() for x in IDS_ENV.split(",") if x.strip()]
+    elif N_EXAMPLES > 0:
+        # Paired Fv only: cent_d needs two designed chains, so a VHH scores NaN
+        # on the metric the run exists to measure.  Sorted rather than sampled
+        # so two runs at the same OF_N are the same experiment.
+        paired = src[src.ig_type == "paired_fv"] if "ig_type" in src else src
+        ids = sorted(paired.example_id.tolist())[:N_EXAMPLES]
+        if len(ids) < N_EXAMPLES:
+            raise SystemExit(f"only {len(ids)} paired_fv examples available, asked for {N_EXAMPLES}")
+    else:
+        ids = [DEFAULT_ID]
+    missing = [i for i in ids if i not in set(src.example_id)]
+    if missing:
+        raise SystemExit(f"not in train.parquet: {missing}; ids look like {list(src.example_id[:3])}")
+    return ids
+
+
+def write_parquets(src, ids, out_dir):
+    """A combined training parquet, plus one per example for conditioning."""
+    rows = pd.concat([src[src.example_id == i] for i in ids], ignore_index=True)
+    train_p = os.path.join(SPLIT_DIR, f"overfit_{len(ids)}ex{('_' + TAG) if TAG else ''}.parquet")
+    pd.concat([rows] * REPEAT, ignore_index=True).to_parquet(train_p, index=False)
+    per_example = {}
+    for i in ids:
+        p = os.path.join(SPLIT_DIR, f"overfit_cond_{i}.parquet")
+        src[src.example_id == i].to_parquet(p, index=False)
+        per_example[i] = p
+    print(f"training parquet: {train_p}  ({len(ids)} example(s) x {REPEAT} = {len(rows) * REPEAT} rows)")
+    for i in ids:
+        r = src[src.example_id == i].iloc[0]
+        print(f"       {i}: {int(r.n_residues_total)} residues, {int(r.n_framework)} framework")
+    return train_p, per_example
+
+
+def kabsch(P, Q):
+    Pc, Qc = P - P.mean(0), Q - Q.mean(0)
+    V, S, W = np.linalg.svd(Pc.T @ Qc)
+    R = V @ np.diag([1, 1, np.sign(np.linalg.det(V @ W))]) @ W
+    return float(np.sqrt((((Pc @ R) - Qc) ** 2).sum(1).mean()))
+
+
+def rg(ca):
+    return float(np.sqrt(((ca - ca.mean(0)) ** 2).sum(1).mean()))
+
+
+def line(tag, m):
+    return f"  {tag:24s} " + "  ".join(
+        f"{k} {m[k]:6.2f}" if isinstance(m[k], float) else f"{k} {m[k]:5d}" for k in KEYS)
+
+
+def median_of(rows):
+    return {k: (float(np.nanmedian([r[k] for r in rows])) if isinstance(rows[0][k], float)
+                else int(np.nanmedian([r[k] for r in rows]))) for k in KEYS}
+
+
+def main():
+    if not os.environ.get("DATA_PATH"):
+        print("DATA_PATH is not set; run `source env.sh` or export it first")
+        return 2
+
+    import hydra
+    import lightning as L
+    import loralib as lora
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf, open_dict
+
+    import biotite.structure as struc
+    from biotite.structure.io.pdb import PDBFile
+
+    from proteinfoundation.proteina import Proteina
+    from proteinfoundation.train import _splice_pretrained_weights
+    from proteinfoundation.utils.lora_utils import replace_lora_layers
+    from proteinfoundation.utils.pdb_utils import write_prot_to_pdb
+    from proteinfoundation.utils.sample_utils import sample_formatting
+
+    src = pd.read_parquet(os.path.join(SPLIT_DIR, "train.parquet"))
+    ids = select_ids(src)
+    run_slug = ids[0] if len(ids) == 1 else f"{len(ids)}ex"
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "framework_cond", "out",
+                       f"overfit_{run_slug}" + (f"_{TAG}" if TAG else ""))
+    os.makedirs(out, exist_ok=True)
+    train_p, cond_parquets = write_parquets(src, ids, out)
+
+    with initialize_config_dir(version_base=None, config_dir=os.path.join(os.getcwd(), "configs")):
+        cfg = compose(config_name="training_antibody_fv")
+    with open_dict(cfg):
+        cfg.dataset.datamodule.metadata_file = train_p
+        cfg.dataset.datamodule.val_metadata_file = train_p
+        cfg.dataset.datamodule.batch_size = 1
+        cfg.dataset.datamodule.num_workers = WORKERS
+        cfg.dataset.datamodule.cluster_column = None
+        cfg.opt.lr = LR
+        # Overfitting: the conditioning must be present every step, or the model
+        # is being asked to learn the unconditional task too.
+        cfg.nn.framework_dropout_prob = 0.0
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"device {dev}, {len(ids)} example(s), {STEPS} steps, lr {LR}, framework_dropout 0.0")
+
+    exp = ExpRun(
+        name=f"overfit_{run_slug}" + (f"_{TAG}" if TAG else ""),
+        group="overfit",
+        tags=["overfit", f"n{len(ids)}"] + ([TAG] if TAG else []),
+        notes="LoRA overfit probe: can the adapters reach the separated Ig arrangement?",
+        config={
+            "example_ids": ids, "n_examples": len(ids), "steps": STEPS, "lr": LR,
+            "seeds": N_SEEDS, "sample_steps": NSTEPS_SAMPLE, "repeat": REPEAT,
+            "lora_r": cfg.lora.r, "lora_alpha": cfg.lora.lora_alpha,
+            "framework_dropout_prob": 0.0, "tag": TAG,
+            "chain_index_offset": any(
+                "ChainIndexOffsetTransform" in str(t.get("_target_", ""))
+                for t in cfg.dataset.datamodule.atom37_transforms),
+        },
+    )
+    with exp:
+        model = Proteina(cfg)
+        replace_lora_layers(model, cfg.lora.r, cfg.lora.lora_alpha, cfg.lora.lora_dropout,
+                            cfg.lora.get("exclude_keys", ()))
+        lora.mark_only_lora_as_trainable(model, bias=cfg.lora.train_bias)
+        ckpt = torch.load(cfg.pretrain_ckpt_path, map_location="cpu", weights_only=False)
+        skip = cfg.get("pretrain_splice_skip_prefixes", None)
+        kw = {"skip_prefixes": tuple(skip)} if skip is not None else {}
+        model.load_state_dict(_splice_pretrained_weights(model.state_dict(), ckpt["state_dict"], **kw),
+                              strict=False)
+        del ckpt
+        exp.summary({"trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad)})
+
+        # ---- one fixed conditioning batch per example ----
+        conds = {}
+        for i in ids:
+            with open_dict(cfg):
+                cfg.dataset.datamodule.metadata_file = cond_parquets[i]
+                cfg.dataset.datamodule.val_metadata_file = cond_parquets[i]
+                cfg.dataset.datamodule.num_workers = 0
+            dm_i = hydra.utils.instantiate(cfg.dataset.datamodule)
+            dm_i.setup("fit")
+            conds[i] = next(iter(dm_i.train_dataloader()))
+        with open_dict(cfg):
+            cfg.dataset.datamodule.metadata_file = train_p
+            cfg.dataset.datamodule.val_metadata_file = train_p
+            cfg.dataset.datamodule.num_workers = WORKERS
+        dm = hydra.utils.instantiate(cfg.dataset.datamodule)
+        dm.setup("fit")
+
+        # Per-example geometry fixed up front, so scoring is identical before
+        # and after and across examples.
+        geom = {}
+        for i in ids:
+            cond = conds[i]
+            n = int(cond["mask"].sum())
+            chains = cond["chains"][0][:n].cpu().numpy()
+            uniq = sorted(set(chains.tolist()))
+            if len(uniq) != 2:
+                print(f"WARNING {i} has {len(uniq)} designed chains on the binder axis; cent_d needs two")
+            h_idx = np.where(chains == uniq[0])[0]
+            l_idx = np.where(chains == uniq[-1])[0]
+            true_ca = cond["coords_nm"][0][:n, 1, :].cpu().numpy() * 10.0
+            geom[i] = {
+                "n": n, "h_idx": h_idx, "l_idx": l_idx,
+                "fw": cond["framework_residue_mask"][0][:n].bool(),
+                "seq_true": cond["residue_type"][0][:n],
+                "ref_h": true_ca[h_idx], "ref_l": true_ca[l_idx],
+                "ci": np.where(chains == uniq[0], 7, 11),  # 7 -> H, 11 -> L
+            }
+            print(f"complex {i}: binder {n} residues, VH {len(h_idx)} + VL {len(l_idx)}, "
+                  f"framework {int(geom[i]['fw'].sum())}, "
+                  f"target {int(cond['target_mask'][0].any(-1).sum())}")
+
+        def metrics(i, c37, aat, tag):
+            g = geom[i]
+            path = os.path.join(out, f"{tag}.pdb")
+            write_prot_to_pdb(c37, path, aatype=aat.numpy(), chain_index=g["ci"],
+                              no_indexing=True, overwrite=True)
+            try:
+                arr = PDBFile.read(path).get_structure(model=1)
+                arr = arr[struc.filter_amino_acids(arr)]
+                sse = struc.annotate_sse(arr)
+                sheet = float((sse == "b").mean()) * 100 if len(sse) else float("nan")
+                helix = float((sse == "a").mean()) * 100 if len(sse) else float("nan")
+            except Exception:
+                sheet = helix = float("nan")
+            ca = c37[:, 1, :]
+            ca_h, ca_l = ca[g["h_idx"]], ca[g["l_idx"]]
+            inter = np.linalg.norm(ca_h[:, None] - ca_l[None, :], axis=-1)
+            return {
+                "cent_d": float(np.linalg.norm(ca_h.mean(0) - ca_l.mean(0))),
+                "hl_ct": int((inter < 8.0).sum()),
+                "clash": int((inter < 3.5).sum()),
+                "sheet": sheet,
+                "helix": helix,
+                "rmsd_h": kabsch(ca_h, g["ref_h"]),
+                "rmsd_l": kabsch(ca_l, g["ref_l"]),
+                "rg_h": rg(ca_h),
+                "rg_l": rg(ca_l),
+                "fw": float((aat[g["fw"]] == g["seq_true"][g["fw"]]).float().mean()) * 100,
+            }
+
+        def sample(i, tag):
+            """Sample example i from its fixed conditioning batch, model as it stands."""
+            sampling_cfg = OmegaConf.load("./configs/pipeline/model_sampling.yaml")
+            model.eval().to(dev)
+            cond, g = conds[i], geom[i]
+            rows = []
+            for seed in range(N_SEEDS):
+                batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in cond.items()}
+                batch["nsamples"] = 1
+                batch["nres"] = int(cond["mask"].shape[1])
+                batch["batch_size"] = 1
+                batch["use_framework_feature"] = True
+                batch["use_residue_type_feature"] = False
+                batch["use_ca_coors_nm_feature"] = False
+                torch.manual_seed(seed)
+                with torch.no_grad():
+                    gen = model.fm.full_simulation(
+                        batch=batch, predict_for_sampling=model.predict_for_sampling,
+                        nsteps=NSTEPS_SAMPLE, nsamples=1, n=batch["nres"],
+                        self_cond=sampling_cfg.args.self_cond,
+                        sampling_model_args=sampling_cfg.model, device=torch.device(dev),
+                    )
+                    prots = sample_formatting(
+                        x=gen, extra_info={"mask": batch["mask"]},
+                        ret_mode="coors37_n_aatype",
+                        data_modes=list(model.fm.data_modes),
+                        autoencoder=model.autoencoder,
+                    )
+                nres = g["n"]
+                c37 = prots["coors"][0].detach().cpu().numpy()[:nres]
+                aat = prots["residue_type"][0].long().cpu()[:nres]
+                m = metrics(i, c37, aat, f"{i}_{tag}_seed{seed}")
+                rows.append(m)
+                print(line(f"{i} {tag} s{seed}", m))
+            med = median_of(rows)
+            print(line(f"{i} {tag} MEDIAN", med))
+            exp.summary({f"{tag}/{i}/{k}": v for k, v in med.items()})
+            return med
+
+        # ---- reference ----
+        print("\nreference: the real complexes")
+        ref = {}
+        for i in ids:
+            g = geom[i]
+            ref[i] = metrics(i, conds[i]["coords"][0][:g["n"]].cpu().numpy(),
+                             g["seq_true"], f"{i}_ref_TRUE")
+            print(line(f"{i} real", ref[i]))
+            exp.summary({f"real/{i}/{k}": v for k, v in ref[i].items()})
+
+        # ---- before ----
+        print(f"\nBEFORE training ({N_SEEDS} seeds; untrained adapters are an exact no-op)")
+        before = {i: sample(i, "before") for i in ids}
+
+        # ---- train ----
+        print(f"\ntraining {STEPS} steps on {len(ids)} example(s)")
+        losses = []
+
+        class Log(L.Callback):
+            def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+                loss = float(outputs["loss"] if isinstance(outputs, dict) else outputs)
+                losses.append(loss)
+                step = len(losses)
+                exp.log({"train/loss": loss,
+                         "train/loss_mean20": float(np.mean(losses[-20:]))}, step=step)
+                if step % max(1, STEPS // 10) == 0 or step == 1:
+                    win = losses[-20:]
+                    print(f"       step {step:5d}  loss {loss:8.4f}   "
+                          f"mean(last {len(win)}) {np.mean(win):8.4f}")
+
+        model.train()
+        trainer = L.Trainer(
+            accelerator="gpu" if torch.cuda.is_available() else "cpu", devices=1,
+            max_steps=STEPS, limit_val_batches=0, num_sanity_val_steps=0,
+            precision="32-true" if cfg.get("force_precision_f32") else "bf16-mixed",
+            logger=False, enable_checkpointing=False, enable_progress_bar=False,
+            enable_model_summary=False, callbacks=[Log()],
+        )
+        trainer.fit(model, datamodule=dm)
+        print(f"       loss: first 20 {np.mean(losses[:20]):.4f} -> last 20 {np.mean(losses[-20:]):.4f}")
+        exp.summary({"loss_first20": float(np.mean(losses[:20])),
+                     "loss_last20": float(np.mean(losses[-20:]))})
+
+        lora_path = os.path.join(out, "lora_overfit.pt")
+        torch.save({k: v for k, v in model.state_dict().items() if "lora_" in k}, lora_path)
+        print(f"       adapters saved: {lora_path}")
+
+        # ---- after ----
+        print(f"\nAFTER training ({N_SEEDS} seeds)")
+        after = {i: sample(i, "after") for i in ids}
+
+        # ---- verdict ----
+        print("\n" + "=" * 110)
+        for i in ids:
+            print(line(f"{i} real", ref[i]))
+            print(line(f"{i} before", before[i]))
+            print(line(f"{i} after", after[i]))
+            if len(ids) > 1:
+                print("-" * 110)
+        print("=" * 110)
+
+        rows = []
+        fracs = []
+        for i in ids:
+            moved = after[i]["cent_d"] - before[i]["cent_d"]
+            gap = ref[i]["cent_d"] - before[i]["cent_d"]
+            frac = moved / gap * 100 if gap else float("nan")
+            fracs.append(frac)
+            rows.append([i, ref[i]["cent_d"], before[i]["cent_d"], after[i]["cent_d"], frac,
+                         before[i]["sheet"], after[i]["sheet"], ref[i]["sheet"],
+                         after[i]["clash"], after[i]["rmsd_h"], after[i]["rmsd_l"], after[i]["fw"]])
+            print(f"\n{i}")
+            print(f"  cent_d: {before[i]['cent_d']:.2f} -> {after[i]['cent_d']:.2f} A "
+                  f"(real {ref[i]['cent_d']:.2f}); closed {frac:.0f}% of the gap")
+            print(f"  sheet:  {before[i]['sheet']:.1f} -> {after[i]['sheet']:.1f} % "
+                  f"(real {ref[i]['sheet']:.1f})")
+            print(f"  rmsd:   {before[i]['rmsd_h']:.2f}/{before[i]['rmsd_l']:.2f} -> "
+                  f"{after[i]['rmsd_h']:.2f}/{after[i]['rmsd_l']:.2f} A")
+            print(f"  fw:     {before[i]['fw']:.1f} -> {after[i]['fw']:.1f} %")
+            exp.summary({f"gap_closed_pct/{i}": frac})
+
+        exp.table("per_example", rows, columns=[
+            "example_id", "real_cent_d", "before_cent_d", "after_cent_d", "gap_closed_pct",
+            "before_sheet", "after_sheet", "real_sheet", "after_clash",
+            "after_rmsd_h", "after_rmsd_l", "after_fw"])
+
+        med_frac = float(np.nanmedian(fracs))
+        med_after = median_of([after[i] for i in ids])
+        exp.summary({"median_gap_closed_pct": med_frac,
+                     "worst_gap_closed_pct": float(np.nanmin(fracs)),
+                     "spread_gap_closed_pct": float(np.nanmax(fracs) - np.nanmin(fracs))})
+        exp.summary({f"after_median/{k}": v for k, v in med_after.items()})
+        exp.artifact_dir(f"overfit_{run_slug}_pdbs", out)
+
+        if len(ids) > 1:
+            print(f"\nacross {len(ids)} examples: gap closed median {med_frac:.0f}%, "
+                  f"worst {np.nanmin(fracs):.0f}%, spread {np.nanmax(fracs) - np.nanmin(fracs):.0f} pts")
+            print(line("after MEDIAN", med_after))
+
+        if med_frac >= 50 and med_after["sheet"] > 25:
+            print("\nVERDICT: the adapters can reach the separated Ig arrangement. "
+                  "The collapse is a training problem.")
+        elif med_frac >= 50:
+            print("\nVERDICT: separation learned, but the fold degraded -- the same tradeoff the "
+                  "ablation showed, now inside training.")
+        else:
+            print("\nVERDICT: the adapters did NOT learn to separate the chains even on examples "
+                  "seen hundreds of times. Stage 3 needs a mechanism, not more data.")
+        print(f"\npdbs: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
