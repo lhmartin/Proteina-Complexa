@@ -107,6 +107,15 @@ HOTSPOTS = os.environ.get("OF_HOTSPOTS", "0") in ("1", "true", "True", "yes")
 # 0.0, not the 0.5 the dimer configs use: an ablation that drops the signal
 # half the time cannot say whether the signal works.
 HS_DROPOUT = float(os.environ.get("OF_HS_DROPOUT", "0.0"))
+# ContactTransform picks int(n_interface_contacts * uniform(min_perc, max_perc))
+# hotspots.  The dimer configs' 0.0-0.2 over the ~10-16 interface residues of
+# an Fv rounds to a SINGLE hotspot, which is too weak a signal to conclude
+# anything from: if the pose does not improve, one cannot tell whether epitope
+# conditioning fails or whether one residue was simply not enough to say where.
+# 0.3-0.5 gives 3-8, a real epitope specification that still withholds most of
+# the interface.
+HS_MIN = float(os.environ.get("OF_HS_MIN", "0.3"))
+HS_MAX = float(os.environ.get("OF_HS_MAX", "0.5"))
 SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
 KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l",
         "ag_ct", "ag_cl", "ag_d", "ep_n", "ep_rec", "ep_pre", "fw"]
@@ -355,7 +364,7 @@ def main():
                 return 2
             tl.insert(at + 1, {
                 "_target_": "proteinfoundation.datasets.transforms.ContactTransform",
-                "cutoff": 8.0, "min_perc": 0.0, "max_perc": 0.2,
+                "cutoff": 8.0, "min_perc": HS_MIN, "max_perc": HS_MAX,
                 "contact_prob": 1.0,
                 "contact_dropout_prob": 0.0,
                 "hotspot_dropout_prob": HS_DROPOUT,
@@ -376,6 +385,8 @@ def main():
             "lora_r": cfg.lora.r, "lora_alpha": cfg.lora.lora_alpha,
             "framework_dropout_prob": 0.0, "tag": TAG,
             "hotspots": HOTSPOTS, "hotspot_dropout_prob": HS_DROPOUT if HOTSPOTS else None,
+            "hs_min_perc": HS_MIN if HOTSPOTS else None,
+            "hs_max_perc": HS_MAX if HOTSPOTS else None,
             "chain_index_offset": any(
                 "ChainIndexOffsetTransform" in str(t.get("_target_", ""))
                 for t in cfg.dataset.datamodule.atom37_transforms),
