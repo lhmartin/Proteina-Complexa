@@ -37,7 +37,17 @@ Metrics, all on the generated binder:
     sheet    percent beta, which is what distinguishes an Ig fold from a
              helical bundle of the same size
     rmsd_h/l per-chain superposed RMSD to the true domains
+    ag_ct    binder-to-antigen CA contacts under 8 A.  The antigen is
+             conditioning, not output, but without this a run can place both
+             domains perfectly and dock them nowhere near the epitope and
+             score identically on every other metric.
+    ag_cl    binder-to-antigen CA pairs under 3.5 A (interpenetration)
+    ag_d     closest binder-to-antigen approach, against the real complex's
     fw       framework sequence recovery over the supplied positions
+
+PDBs are written twice: `<tag>.pdb` is the binder alone, which is what the
+secondary-structure metrics read, and `<tag>_complex.pdb` adds the antigen as
+chain A for looking at.
 
 Run from the repository root, with .env sourced:
     .venv/bin/python script_utils/overfit_complexes.py                  # 1a2y alone
@@ -78,7 +88,8 @@ WORKERS = int(os.environ.get("OF_WORKERS", "4"))
 # the whole point of running it twice.
 TAG = os.environ.get("OF_TAG", "")
 SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
-KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l", "fw"]
+KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l",
+        "ag_ct", "ag_cl", "ag_d", "fw"]
 
 
 def select_ids(src):
@@ -241,22 +252,42 @@ def main():
             h_idx = np.where(chains == uniq[0])[0]
             l_idx = np.where(chains == uniq[-1])[0]
             true_ca = cond["coords_nm"][0][:n, 1, :].cpu().numpy() * 10.0
+            # The antigen is conditioning, not output, but without it in the
+            # metrics a run can place both domains perfectly and dock them
+            # nowhere near the epitope and score identically.  x_target is in
+            # nm in the target-centred frame, the same frame the sampled binder
+            # comes back in, so the two are directly comparable in A.
+            t_ok = cond["target_mask"][0][..., 1].bool().cpu().numpy()
+            ag_c37 = cond["x_target"][0].cpu().numpy()[t_ok] * 10.0
+            ag_aat = cond["seq_target"][0].cpu()[t_ok]
             geom[i] = {
                 "n": n, "h_idx": h_idx, "l_idx": l_idx,
                 "fw": cond["framework_residue_mask"][0][:n].bool(),
                 "seq_true": cond["residue_type"][0][:n],
                 "ref_h": true_ca[h_idx], "ref_l": true_ca[l_idx],
                 "ci": np.where(chains == uniq[0], 7, 11),  # 7 -> H, 11 -> L
+                "ag_c37": ag_c37, "ag_ca": ag_c37[:, 1, :], "ag_aat": ag_aat,
+                "hs": cond["target_hotspot_mask"][0].cpu().numpy()[t_ok]
+                      if "target_hotspot_mask" in cond else None,
             }
             print(f"complex {i}: binder {n} residues, VH {len(h_idx)} + VL {len(l_idx)}, "
                   f"framework {int(geom[i]['fw'].sum())}, "
-                  f"target {int(cond['target_mask'][0].any(-1).sum())}")
+                  f"antigen {len(ag_c37)} residues (conditioning)")
 
         def metrics(i, c37, aat, tag):
             g = geom[i]
             path = os.path.join(out, f"{tag}.pdb")
             write_prot_to_pdb(c37, path, aatype=aat.numpy(), chain_index=g["ci"],
                               no_indexing=True, overwrite=True)
+            # A second file with the antigen, for looking at.  The metrics file
+            # stays binder-only because annotate_sse over the complex would
+            # fold the antigen's secondary structure into `sheet`.
+            if len(g["ag_c37"]):
+                write_prot_to_pdb(
+                    np.concatenate([c37, g["ag_c37"]]), os.path.join(out, f"{tag}_complex.pdb"),
+                    aatype=np.concatenate([aat.numpy(), g["ag_aat"].numpy()]),
+                    chain_index=np.concatenate([g["ci"], np.zeros(len(g["ag_c37"]), dtype=int)]),
+                    no_indexing=True, overwrite=True)
             try:
                 arr = PDBFile.read(path).get_structure(model=1)
                 arr = arr[struc.filter_amino_acids(arr)]
@@ -268,6 +299,12 @@ def main():
             ca = c37[:, 1, :]
             ca_h, ca_l = ca[g["h_idx"]], ca[g["l_idx"]]
             inter = np.linalg.norm(ca_h[:, None] - ca_l[None, :], axis=-1)
+            if len(g["ag_ca"]):
+                agd = np.linalg.norm(ca[:, None] - g["ag_ca"][None, :], axis=-1)
+                ag_ct, ag_cl, ag_d = int((agd < 8.0).sum()), int((agd < 3.5).sum()), float(agd.min())
+            else:
+                ag_ct = ag_cl = 0
+                ag_d = float("nan")
             return {
                 "cent_d": float(np.linalg.norm(ca_h.mean(0) - ca_l.mean(0))),
                 "hl_ct": int((inter < 8.0).sum()),
@@ -278,6 +315,13 @@ def main():
                 "rmsd_l": kabsch(ca_l, g["ref_l"]),
                 "rg_h": rg(ca_h),
                 "rg_l": rg(ca_l),
+                # Binder-to-antigen: contacts under 8 A, fused pairs under
+                # 3.5 A, and closest approach.  The real complex sets the bar;
+                # ag_d far above it means the binder was built beside the
+                # antigen rather than on it.
+                "ag_ct": ag_ct,
+                "ag_cl": ag_cl,
+                "ag_d": ag_d,
                 "fw": float((aat[g["fw"]] == g["seq_true"][g["fw"]]).float().mean()) * 100,
             }
 
@@ -325,7 +369,14 @@ def main():
         ref = {}
         for i in ids:
             g = geom[i]
-            ref[i] = metrics(i, conds[i]["coords"][0][:g["n"]].cpu().numpy(),
+            # coords_nm, not coords: CenteringTransform centres the nm copy
+            # only, so `coords` sits in a different frame from x_target and the
+            # sampled binder.  The binder-internal metrics are invariant to
+            # that (a rigid transform), but every antigen metric is measured
+            # against x_target and would be meaningless -- measured on the real
+            # complexes, `coords` gives 0 contacts at 149 A or 373 at 0.24 A,
+            # where coords_nm gives 19-36 contacts at 4.2-4.9 A.
+            ref[i] = metrics(i, conds[i]["coords_nm"][0][:g["n"]].cpu().numpy() * 10.0,
                              g["seq_true"], f"{i}_ref_TRUE")
             print(line(f"{i} real", ref[i]))
             exp.summary({f"real/{i}/{k}": v for k, v in ref[i].items()})
@@ -398,6 +449,9 @@ def main():
                   f"(real {ref[i]['sheet']:.1f})")
             print(f"  rmsd:   {before[i]['rmsd_h']:.2f}/{before[i]['rmsd_l']:.2f} -> "
                   f"{after[i]['rmsd_h']:.2f}/{after[i]['rmsd_l']:.2f} A")
+            print(f"  ag:     contacts {before[i]['ag_ct']} -> {after[i]['ag_ct']} "
+                  f"(real {ref[i]['ag_ct']}), closest {before[i]['ag_d']:.2f} -> "
+                  f"{after[i]['ag_d']:.2f} A (real {ref[i]['ag_d']:.2f})")
             print(f"  fw:     {before[i]['fw']:.1f} -> {after[i]['fw']:.1f} %")
             exp.summary({f"gap_closed_pct/{i}": frac})
 
