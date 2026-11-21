@@ -143,6 +143,13 @@ class BuildConfig:
 
     # ---- runtime -----------------------------------------------------------
     n_workers_fetch: int = 8
+    # Stage 6 writes each complex in its own worker process: gemmi segfaults
+    # non-deterministically at corpus scale (same inputs, crash at entry 24 on
+    # one run and 3,565 on the next), so an in-process loop loses the whole
+    # stage to one bad draw.  A worker is retired after this many entries so no
+    # process accumulates whatever state precedes the crash.
+    n_workers_write: int = 8
+    write_tasks_per_child: int = 200
     force: bool = False
 
     # -- derived paths --------------------------------------------------------
@@ -217,6 +224,13 @@ class BuildConfig:
         return d
 
 
+# "flag not given" must be distinguishable from "flag given as None", because
+# slice_size=None is the meaningful value that takes the whole corpus.  With
+# None as the argparse default, `--slice-size none` was silently ignored and the
+# build quietly produced a 200-entry slice instead.
+UNSET = object()
+
+
 def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Expose every BuildConfig field as a flag, so defaults are overridable."""
     defaults = BuildConfig()
@@ -224,25 +238,25 @@ def add_common_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         value = getattr(defaults, f.name)
         flag = "--" + f.name.replace("_", "-")
         if f.name == "force":
-            parser.add_argument(flag, action="store_true",
+            parser.add_argument(flag, action="store_true", default=UNSET,
                                 help="redo work even if the cache has it")
         elif isinstance(value, tuple):
-            parser.add_argument(flag, nargs="*", default=None,
+            parser.add_argument(flag, nargs="*", default=UNSET,
                                 help=f"default: {list(value)}")
         elif isinstance(value, bool):
-            parser.add_argument(flag, type=_boolish, default=None,
+            parser.add_argument(flag, type=_boolish, default=UNSET,
                                 help=f"default: {value}")
         elif isinstance(value, Path):
-            parser.add_argument(flag, type=Path, default=None,
+            parser.add_argument(flag, type=Path, default=UNSET,
                                 help=f"default: {value}")
         elif value is None or isinstance(value, int) and not isinstance(value, bool):
-            parser.add_argument(flag, type=_int_or_none, default=None,
-                                help=f"default: {value}")
+            parser.add_argument(flag, type=_int_or_none, default=UNSET,
+                                help=f"default: {value}; \"none\" is accepted")
         elif isinstance(value, float):
-            parser.add_argument(flag, type=float, default=None,
+            parser.add_argument(flag, type=float, default=UNSET,
                                 help=f"default: {value}")
         else:
-            parser.add_argument(flag, default=None, help=f"default: {value}")
+            parser.add_argument(flag, default=UNSET, help=f"default: {value}")
     return parser
 
 
@@ -264,8 +278,8 @@ def config_from_args(args: argparse.Namespace) -> BuildConfig:
     """Build a config from parsed args, leaving unspecified flags at default."""
     kwargs = {}
     for f in dataclasses.fields(BuildConfig):
-        v = getattr(args, f.name, None)
-        if v is None:
+        v = getattr(args, f.name, UNSET)
+        if v is UNSET:
             continue
         if isinstance(getattr(BuildConfig(), f.name), tuple):
             v = tuple(v)

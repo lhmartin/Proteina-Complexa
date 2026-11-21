@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import gemmi
@@ -190,54 +192,184 @@ def write_one(cfg: BuildConfig, inst: pd.Series, side: pd.DataFrame
     return dest, pd.DataFrame(sidecar_rows)
 
 
+def _write_and_measure(cfg: BuildConfig, inst: pd.Series, side: pd.DataFrame
+                       ) -> tuple[dict | None, pd.DataFrame | None, str | None]:
+    """write_one plus the measurements, as one unit of work for a worker."""
+    dest, payload = write_one(cfg, inst, side)
+    if dest is None:
+        return None, None, payload       # payload is the failure reason
+    st = gemmi.read_structure(str(dest))
+    n_res = sum(len(c) for c in st[0])
+    row = {
+        **{k: inst[k] for k in (
+            "example_id", "pdb_id", "ig_type", "resolution",
+            "deposit_date", "release_date", "is_pinned")},
+        "path": str(dest.resolve()),
+        "n_residues_total": n_res,
+        "n_framework": int(payload["is_framework"].sum()),
+        "n_cdr": int((payload["cdr_id"] > 0).sum()),
+        "n_antibody_residues": len(payload),
+        "n_antigen_residues": n_res - len(payload),
+        "chains_written": "|".join(c.name for c in st[0]),
+    }
+    return row, payload, None
+
+
+def _shard_paths(cfg: BuildConfig, example_id: str) -> tuple[Path, Path]:
+    d = cfg.cache / "write_shards"
+    return d / f"{example_id}.row.parquet", d / f"{example_id}.sidecar.parquet"
+
+
+def _write_shard(cfg: BuildConfig, example_id: str, row: dict,
+                 payload: pd.DataFrame) -> None:
+    """Persist one entry's result so a crashed run resumes instead of restarting."""
+    row_path, side_path = _shard_paths(cfg, example_id)
+    row_path.parent.mkdir(parents=True, exist_ok=True)
+    payload.to_parquet(side_path, index=False)
+    # Parquet, not JSON: the row carries a float resolution, dates and a bool,
+    # and round-tripping those through JSON would change their dtypes in
+    # written.parquet.  The sidecar is written first so a row shard on disk
+    # always implies its sidecar is too, which is what makes resume sound.
+    pd.DataFrame([row]).to_parquet(row_path, index=False)
+
+
+def _worker(args: tuple[BuildConfig, pd.Series, pd.DataFrame]
+            ) -> tuple[str, str | None]:
+    """Run one entry in a worker process and shard its result to disk.
+
+    Results go to disk rather than back through the pool because the point of
+    the subprocess is to survive a worker that dies mid-task: a shard already on
+    disk is kept even if the process holding its return value never returns.
+    """
+    cfg, inst, side = args
+    example_id = str(inst["example_id"])
+    try:
+        row, payload, reason = _write_and_measure(cfg, inst, side)
+    except Exception as exc:  # noqa: BLE001 - counted, not fatal
+        return example_id, f"exception: {exc}"
+    if row is None:
+        return example_id, reason
+    _write_shard(cfg, example_id, row, payload)
+    return example_id, None
+
+
+def _collect_shards(cfg: BuildConfig, example_ids: list[str]
+                    ) -> tuple[list[pd.DataFrame], list[pd.DataFrame]]:
+    rows, sidecars = [], []
+    for example_id in example_ids:
+        row_path, side_path = _shard_paths(cfg, example_id)
+        if row_path.exists() and side_path.exists():
+            rows.append(pd.read_parquet(row_path))
+            sidecars.append(pd.read_parquet(side_path))
+    return rows, sidecars
+
+
 def write(cfg: BuildConfig) -> pd.DataFrame:
+    """Write every surviving complex, one worker process per entry.
+
+    Entries are farmed out to a process pool rather than written in-process
+    because gemmi segfaults non-deterministically somewhere in this stage on
+    corpus-scale input: the same script over the same 7,241 inputs died at entry
+    24 on one run and 3,565 on the next, always inside `_copy_residue`'s atom
+    loop, with flat RSS and 4 open descriptors, so neither memory nor descriptor
+    exhaustion explains it.  The crash point moving with allocation pattern is
+    the signature of a heap bug below Python, which this stage cannot fix.
+    Isolating each entry bounds the damage to that entry: the pool notices the
+    dead worker, the entry is recorded as a failure, and the remaining 7,240 are
+    unaffected.  `max_tasks_per_child` also retires workers periodically, so no
+    single process accumulates whatever state precedes the crash.
+
+    Results are sharded to `cache/write_shards/` as they are produced, so a run
+    killed for any reason resumes from what is already on disk instead of
+    redoing the whole stage.  Set `force=True` to ignore the shards.
+    """
     inst_path = cfg.cache / "instances.parquet"
     if not inst_path.exists() or not cfg.annotations_parquet.exists():
         raise FileNotFoundError("run s5_annotate first")
     instances = pd.read_parquet(inst_path)
     annotations = pd.read_parquet(cfg.annotations_parquet)
     cfg.mkdirs()
-    logger.info(f"writing {len(instances)} complexes to {cfg.structures}")
+    (cfg.cache / "write_shards").mkdir(parents=True, exist_ok=True)
 
     by_example = dict(tuple(annotations.groupby("example_id")))
-    rows: list[dict] = []
-    sidecars: list[pd.DataFrame] = []
     failures: dict[str, int] = {}
 
-    for n, (_, inst) in enumerate(instances.iterrows(), 1):
-        side = by_example.get(inst["example_id"])
+    todo: list[tuple[BuildConfig, pd.Series, pd.DataFrame]] = []
+    all_ids: list[str] = []
+    n_resumed = 0
+    for _, inst in instances.iterrows():
+        example_id = str(inst["example_id"])
+        all_ids.append(example_id)
+        side = by_example.get(example_id)
         if side is None or side.empty:
             failures["no_annotation_rows"] = failures.get("no_annotation_rows", 0) + 1
             continue
+        row_path, side_path = _shard_paths(cfg, example_id)
+        if not cfg.force and row_path.exists() and side_path.exists():
+            n_resumed += 1
+            continue
+        todo.append((cfg, inst, side))
+
+    n_proc = max(1, min(cfg.n_workers_write, len(todo))) if todo else 1
+    logger.info(f"writing {len(todo)} complexes to {cfg.structures} "
+                f"({n_resumed} already done, {n_proc} processes)")
+
+    done = 0
+    pending = list(todo)
+    while pending:
+        crashed: list[tuple[BuildConfig, pd.Series, pd.DataFrame]] = []
         try:
-            dest, payload = write_one(cfg, inst, side)
-        except Exception as exc:  # noqa: BLE001 - counted, not fatal
-            logger.warning(f"{inst['example_id']}: {exc}")
-            failures["exception"] = failures.get("exception", 0) + 1
-            continue
-        if dest is None:
-            failures[payload] = failures.get(payload, 0) + 1
-            continue
+            with ProcessPoolExecutor(
+                    max_workers=n_proc,
+                    max_tasks_per_child=cfg.write_tasks_per_child) as pool:
+                futures = {pool.submit(_worker, item): item for item in pending}
+                for fut in as_completed(futures):
+                    item = futures[fut]
+                    try:
+                        example_id, reason = fut.result()
+                    except BrokenProcessPool:
+                        crashed.append(item)
+                        continue
+                    if reason is not None:
+                        key = reason.split(":")[0]
+                        failures[key] = failures.get(key, 0) + 1
+                        if key == "exception":
+                            logger.warning(f"{example_id}: {reason}")
+                    done += 1
+                    if done % 200 == 0:
+                        logger.info(f"  {done}/{len(todo)}")
+        except BrokenProcessPool:
+            # The pool died with futures still unresolved; anything without a
+            # shard on disk has not been done and is retried.
+            crashed = [item for item in pending
+                       if not _shard_paths(cfg, str(item[1]["example_id"]))[0].exists()]
 
-        sidecars.append(payload)
-        st = gemmi.read_structure(str(dest))
-        n_res = sum(len(c) for c in st[0])
-        rows.append({
-            **{k: inst[k] for k in (
-                "example_id", "pdb_id", "ig_type", "resolution",
-                "deposit_date", "release_date", "is_pinned")},
-            "path": str(dest.resolve()),
-            "n_residues_total": n_res,
-            "n_framework": int(payload["is_framework"].sum()),
-            "n_cdr": int((payload["cdr_id"] > 0).sum()),
-            "n_antibody_residues": len(payload),
-            "n_antigen_residues": n_res - len(payload),
-            "chains_written": "|".join(c.name for c in st[0]),
-        })
-        if n % 50 == 0:
-            logger.info(f"  {n}/{len(instances)}")
+        if not crashed:
+            break
+        # A worker died on one of these.  Retry them one at a time, one process
+        # each, so the single offending entry is identified rather than taking
+        # its batch down with it.
+        logger.warning(f"{len(crashed)} entries were in flight when a worker "
+                       "died; retrying them individually")
+        still_bad = []
+        for item in crashed:
+            example_id = str(item[1]["example_id"])
+            try:
+                with ProcessPoolExecutor(max_workers=1) as solo:
+                    _, reason = solo.submit(_worker, item).result()
+            except BrokenProcessPool:
+                logger.error(f"{example_id}: worker died writing this entry; "
+                             "recorded as a failure and skipped")
+                failures["worker_crash"] = failures.get("worker_crash", 0) + 1
+                continue
+            if reason is not None:
+                key = reason.split(":")[0]
+                failures[key] = failures.get(key, 0) + 1
+            done += 1
+        pending = still_bad
 
-    written = pd.DataFrame(rows)
+    rows, sidecars = _collect_shards(cfg, all_ids)
+    written = (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame())
     sidecar = (pd.concat(sidecars, ignore_index=True) if sidecars
                else pd.DataFrame())
 
