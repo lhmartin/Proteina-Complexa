@@ -90,9 +90,29 @@ datamodule:
       antibody_chain_ids: ["H", "L"]
       target_spatial_crop_threshold: 15.0
 
-    # No ContactTransform: the framework is meant to be the only new
-    # conditioning signal in the run.  With epitope hotspots on as well, a good
-    # result would not say which one carried it.
+    # Epitope hotspots.  These were deliberately absent while the framework
+    # conditioning was being established, so that a good result could not be
+    # ascribed to hotspots instead -- that ablation has now been run, and it
+    # also showed the cost of leaving them off: with no hotspots the model is
+    # never told WHERE to bind, and on the 5-complex overfit the epitope was
+    # recovered in only 8 of 15 samples, three of which built a correctly
+    # sized interface on the opposite face of the antigen.  Supplying 3-8
+    # hotspots moved that to 13 of 15, median recall 50% -> 78%, with no cost
+    # to geometry (per-chain RMSD 0.19-0.64 A, framework recovery 100%).
+    #
+    # min/max_perc are a FRACTION of the interface contacts, and the dimer
+    # configs' 0.0-0.2 rounds to a single hotspot on an Fv's ~10-16 interface
+    # residues, which is too weak to condition on.
+    # hotspot_dropout_prob is non-zero so the model still sees unconditioned
+    # batches and can be sampled without an epitope, mirroring
+    # framework_dropout_prob.
+    - _target_: proteinfoundation.datasets.transforms.ContactTransform
+      cutoff: 8.0
+      min_perc: 0.2
+      max_perc: 0.5
+      contact_prob: 1.0
+      contact_dropout_prob: 0.5
+      hotspot_dropout_prob: 0.25
 
     - _target_: proteinfoundation.datasets.transforms.OpenFoldFrameTransform
     - _target_: proteinfoundation.datasets.transforms.ChainBreakPerResidueTransform

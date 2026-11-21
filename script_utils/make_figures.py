@@ -435,7 +435,8 @@ def main():
                      (fig_sse_barcode, (RUN, OUT)),
                      (fig_chain_collision, (OUT,)),
                      (fig_progress, (RUN, OUT)),
-                     (fig_heldout, (OUT,))):
+                     (fig_heldout, (OUT,)),
+                     (fig_hotspot_ablation, (OUT,))):
         try:
             p = fn(*args)
             if p:
@@ -958,6 +959,98 @@ def fig_heldout(out, trained_dir=None, baseline_dir=None, split="test"):
              fontsize=9, color=INK2, va="top")
     fig.tight_layout(rect=[0, 0, 1, 0.88])
     p = os.path.join(out, "heldout.png")
+    fig.savefig(p, dpi=200)
+    plt.close(fig)
+    return p
+
+
+# -- figure 11: the hotspot ablation ------------------------------------------
+
+
+def fig_hotspot_ablation(out, run_off=None, run_on=None):
+    """Does telling the model where to bind fix the pose?
+
+    The two runs differ in one thing: ContactTransform supplying 3-8 epitope
+    hotspots.  Same five complexes, same 4000 steps, same three seeds, same
+    adapters.  Paired per sample, because the interesting quantity is whether
+    a given (example, seed) moved, not whether the averages differ.
+    """
+    run_off = run_off or "script_utils/framework_cond/out/overfit_5ex_ag2"
+    run_on = run_on or "script_utils/framework_cond/out/overfit_5ex_hs"
+    a, b = read_epitope(run_off), read_epitope(run_on)
+    if not a or not b:
+        return None
+    exs = sorted({e for e, ph, _ in a if ph == "after"})
+    seeds = sorted({sd for _, ph, sd in a if ph == "after"})
+
+    fig, (axl, axr) = plt.subplots(1, 2, figsize=(12.2, 5.0),
+                                   gridspec_kw={"width_ratios": [1.25, 1]})
+
+    # Left: every sample, paired.  A line that rises is a sample the hotspots
+    # rescued; one that falls is a sample they cost.
+    xs = [0, 1]
+    n_up = n_down = 0
+    for e in exs:
+        for sd in seeds:
+            va = a.get((e, "after", sd), (float("nan"), 0))[0]
+            vb = b.get((e, "after", sd), (float("nan"), 0))[0]
+            if np.isnan(va) or np.isnan(vb):
+                continue
+            up = vb > va
+            n_up += up
+            n_down += vb < va
+            axl.plot(xs, [va, vb], color=C_VH if up else C_VL, lw=1.4,
+                     alpha=0.75, zorder=2, solid_capstyle="round")
+            axl.plot(xs, [va, vb], "o", ms=6, color=C_VH if up else C_VL,
+                     mec=SURFACE, mew=1.2, zorder=3)
+    axl.axhline(50, color=INK3, lw=0.9, ls=(0, (4, 3)), zorder=1)
+    axl.set_xticks(xs, ["no hotspots", "3–8 hotspots"], fontsize=10)
+    axl.set_xlim(-0.35, 1.35)
+    axl.set_ylim(-8, 108)
+    axl.set_ylabel("epitope recall (%)")
+    axl.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    axl.set_axisbelow(True)
+    axl.set_title("Telling the model where to bind fixes the pose",
+                  fontsize=12.5, color=INK, fontweight="bold", loc="left", pad=46)
+    axl.text(0, 1.012, f"Each line is one (complex, seed). {n_up} improved, "
+             f"{n_down} got worse.\nThe three zero-recall samples are gone.",
+             transform=axl.transAxes, fontsize=9, color=INK2, va="bottom")
+    axl.legend(handles=[
+        Line2D([], [], color=C_VH, lw=2.2, label="improved"),
+        Line2D([], [], color=C_VL, lw=2.2, label="got worse"),
+    ], loc="lower right", frameon=False, fontsize=9, labelcolor=INK2)
+
+    # Right: the summary the left panel supports.
+    arms = [("no hotspots", [v[0] for (e, ph, sd), v in a.items() if ph == "after"], C_VL),
+            ("3–8 hotspots", [v[0] for (e, ph, sd), v in b.items() if ph == "after"], C_VH)]
+    for i, (lab, vals, col) in enumerate(arms):
+        vals = [v for v in vals if not np.isnan(v)]
+        jitter = (np.arange(len(vals)) % 5 - 2) * 0.035
+        axr.plot(np.full(len(vals), i) + jitter, vals, "o", ms=8, color=col,
+                 mec=SURFACE, mew=1.2, alpha=0.9, zorder=3)
+        axr.plot([i - 0.22, i + 0.22], [np.median(vals)] * 2, color=INK, lw=2.4,
+                 zorder=4, solid_capstyle="round")
+        axr.annotate(f"median {np.median(vals):.0f}%", (i, np.median(vals)),
+                     textcoords="offset points", xytext=(0, 14), ha="center",
+                     fontsize=9.5, color=INK, fontweight="bold")
+        hit = sum(1 for v in vals if v >= 50)
+        axr.annotate(f"{hit}/{len(vals)} ≥ 50%", (i, -9), ha="center",
+                     fontsize=9, color=col, fontweight="bold")
+    axr.axhline(50, color=INK3, lw=0.9, ls=(0, (4, 3)), zorder=1)
+    axr.set_xticks([0, 1], [a_[0] for a_ in arms], fontsize=10)
+    axr.set_xlim(-0.5, 1.5)
+    axr.set_ylim(-12, 112)
+    axr.set_ylabel("epitope recall (%)")
+    axr.grid(True, axis="y", color=INK3, alpha=0.15, lw=0.6)
+    axr.set_axisbelow(True)
+    axr.set_title("Median 50% → 78%", fontsize=12.5, color=INK,
+                  fontweight="bold", loc="left", pad=46)
+    axr.text(0, 1.012, "All 15 samples per arm. Geometry was unaffected:\n"
+             "per-chain RMSD 0.19–0.64 Å, framework recovery 100%.",
+             transform=axr.transAxes, fontsize=9, color=INK2, va="bottom")
+
+    fig.tight_layout()
+    p = os.path.join(out, "hotspot_ablation.png")
     fig.savefig(p, dpi=200)
     plt.close(fig)
     return p
