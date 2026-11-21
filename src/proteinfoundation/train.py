@@ -365,6 +365,33 @@ def store_n_log_configs(cfg_exp, cfg_data, run_name: str, ckpt_path_store: str, 
     store_n_log_config(cfg_data, cfg_data_file, wandb_logger)
 
 
+def _scrub_wandb_placeholders() -> None:
+    """Drop the `.env` wandb placeholders so a long run is actually logged.
+
+    `.env_example` ships `WANDB_API_KEY` and `WANDB_ENTITY` as placeholders,
+    and `load_dotenv()` injects them into the environment where they take
+    precedence over a working `~/.netrc` credential.  Both fail late rather
+    than loudly: a short key is refused at `wandb.init`, and a bad entity is
+    ACCEPTED at init and only fails on upload -- after the run has done its
+    work.  With `log.wandb_entity: null` the entity comes from the
+    environment, so the placeholder is what a training run would use.
+
+    `script_utils/exp_logging.py` does the same for the probe scripts; the
+    logic is duplicated rather than imported because `src/` does not depend on
+    `script_utils/`.
+    """
+    key = os.environ.get("WANDB_API_KEY", "")
+    if key and len(key) < 40:
+        os.environ.pop("WANDB_API_KEY", None)
+        log_info(f"wandb: ignoring the placeholder WANDB_API_KEY from .env ({len(key)} "
+                 "chars, needs 40+); falling back to ~/.netrc")
+    ent = os.environ.get("WANDB_ENTITY", "")
+    if ent.startswith("YOUR_") or ent.upper() in ("CHANGEME", "TODO", "NONE", "NULL"):
+        os.environ.pop("WANDB_ENTITY", None)
+        log_info(f"wandb: ignoring the placeholder WANDB_ENTITY from .env ({ent}); "
+                 "using the account default")
+
+
 @hydra.main(
     version_base=None,
     config_path="../../configs",
@@ -372,6 +399,7 @@ def store_n_log_configs(cfg_exp, cfg_data, run_name: str, ckpt_path_store: str, 
 )
 def main(cfg_exp) -> None:
     load_dotenv()
+    _scrub_wandb_placeholders()
     log_info(f"Name of config being used: {HydraConfig.get().job.config_name}")
 
     is_cluster_run = check_cluster()
