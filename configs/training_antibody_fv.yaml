@@ -107,6 +107,11 @@ lora:
 opt:
   lr: 0.0001
   max_epochs: 10000000
+  # A step budget is how a bounded run is actually specified: with max_epochs
+  # the length depends on the epoch size, and the epoch size depends on the
+  # cluster-balanced sampler rather than on the number of examples.  -1 leaves
+  # it unlimited.
+  max_steps: -1
   accumulate_grad_batches: 1
   skip_nan_grad: True
   grad_and_weight_analysis: False

@@ -432,3 +432,73 @@ class ChainIndexOffsetTransform(BaseTransform):
         rank = torch.searchsorted(order, chains)
         graph.residue_pdb_idx = graph.residue_pdb_idx + rank.to(graph.residue_pdb_idx.dtype) * self.offset
         return graph
+
+
+class DropNonStandardTargetResiduesTransform(BaseTransform):
+    """Remove antigen positions the model has no amino-acid slot for.
+
+    The target sequence feature one-hots `seq_target` into 20 classes
+    (`seq_feats.py:185`, reached from `target_feats.py:530`), so every value
+    must be a standard amino acid, 0..19.  The loader's encoding also emits
+    UNK (21) and the atomize tokens `<A>` (32) and `<G>` (33) for ligands,
+    glycans and modified residues, and an antigen that carries any of them
+    takes the whole run down with a device-side assert from the one-hot's
+    scatter -- no field name, no example id, no value.
+
+    This cannot be caught by validating the dataset up front.  The antigen
+    crop is RANDOM, so whether an atomized token lands in the crop changes
+    every epoch: scanning all 125 training examples by index found nothing,
+    and training then died at step 42 on a 60-residue crop containing one
+    `<A>`.  The fix has to live in the pipeline, not in a pre-flight check.
+
+    Dropping the position is the conservative choice.  These tokens are not
+    amino acids, the antigen is conditioning rather than something the model
+    generates, and the alternative -- mapping them onto some standard residue
+    -- would feed the model chemistry that is not there.
+
+    Must run after `ExtractTargetCoordinatesTransform`, which creates the
+    target arrays this subsets.
+    """
+
+    # 0..19 are the standard amino acids in the loader's encoding; see
+    # `check_examples.MAX_RESIDUE_TYPE`.
+    MAX_STANDARD = 19
+
+    def __init__(self, warn: bool = True):
+        self.warn = warn
+
+    def __call__(self, graph):
+        seq = getattr(graph, "seq_target", None)
+        if seq is None or seq.numel() == 0:
+            return graph
+        keep = (seq >= 0) & (seq <= self.MAX_STANDARD)
+        if bool(keep.all()):
+            return graph
+        n_drop = int((~keep).sum())
+        n_target = seq.shape[0]
+        if not bool(keep.any()):
+            raise ValueError(
+                f"every one of this example's {n_target} antigen residues is outside "
+                "the model's 20-letter alphabet; it cannot be used as conditioning"
+            )
+        # Only target-axis attributes, matched by name AND by leading
+        # dimension: a binder array that happens to be the same length must
+        # not be subset by an antigen mask.
+        for name in list(graph.keys()):
+            if "target" not in name.lower():
+                continue
+            v = getattr(graph, name)
+            if torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == n_target:
+                setattr(graph, name, v[keep])
+        for count_attr in ("target_residue_count", "n_target"):
+            if hasattr(graph, count_attr):
+                v = getattr(graph, count_attr)
+                setattr(graph, count_attr,
+                        torch.as_tensor(int(keep.sum()), dtype=torch.as_tensor(v).dtype)
+                        if torch.is_tensor(v) else int(keep.sum()))
+        if self.warn:
+            logger.warning(
+                f"dropped {n_drop} of {n_target} antigen residues outside the model's "
+                f"20-letter alphabet (values {sorted(set(seq[~keep].tolist()))})"
+            )
+        return graph

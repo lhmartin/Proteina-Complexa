@@ -122,6 +122,17 @@ datamodule:
     - _target_: proteinfoundation.datasets.transforms.ExtractTargetCoordinatesTransform
       compact_mode: true
 
+    # Drop antigen positions outside the model's 20-letter alphabet.  The
+    # target sequence feature one-hots seq_target into 20 classes, and the
+    # loader also emits UNK (21) and the atomize tokens <A> (32) / <G> (33)
+    # for ligands, glycans and modified residues -- any of which kills the run
+    # with a bare device-side assert.  This cannot be screened up front: the
+    # antigen crop is random, so whether such a token lands in the crop
+    # changes every epoch.  Scanning all 125 training examples by index found
+    # nothing, and training then died at step 42 on a 60-residue crop holding
+    # one <A>.
+    - _target_: proteinfoundation.datasets.antibody_transforms.DropNonStandardTargetResiduesTransform
+
     # Compact the framework onto its own [k] axis and register the token group.
     # Sequence-only (22 dims): supplying coordinates would supply a committed
     # pose and hand the model most of the structure-prediction problem.

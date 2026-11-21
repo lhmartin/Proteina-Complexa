@@ -113,7 +113,14 @@ def get_training_precision(cfg_exp, is_cluster_run: bool) -> str:
     if not cfg_exp.force_precision_f32:
         log_info("Using mixed precision")
         torch.set_float32_matmul_precision("medium")
-        if is_cluster_run:
+        # bf16 wherever the GPU supports it, not only on the cluster.  fp16
+        # brings a GradScaler, and with `skip_nan_grad` the optimiser can be
+        # stepped on an iteration the scaler never scaled, which fails as
+        # "No inf checks were recorded for this optimizer" -- on the first
+        # step, so the run dies at once rather than degrading.  bf16 needs no
+        # scaler, and every probe this recipe is compared against ran bf16, so
+        # matching it also keeps the numbers comparable.
+        if is_cluster_run or (torch.cuda.is_available() and torch.cuda.is_bf16_supported()):
             precision = "bf16-mixed"
         else:
             precision = "16"

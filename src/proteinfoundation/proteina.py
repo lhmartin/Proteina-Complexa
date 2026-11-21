@@ -387,7 +387,12 @@ class Proteina(L.LightningModule):
                 sync_dist=True,
             )
 
-    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int):
+    # dataloader_idx defaults to 0: Lightning passes it only when there is
+    # more than one val dataloader, and refuses to run at all when a required
+    # parameter cannot be filled.  The antibody recipe validates on a single
+    # loader, so without the default the run dies at the first validation --
+    # after training has already started.
+    def validation_step(self, batch: dict, batch_idx: int, dataloader_idx: int = 0):
         """Validation step dispatching to length-based generation or data-based loss.
 
         Args:
