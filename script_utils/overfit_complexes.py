@@ -97,6 +97,16 @@ WORKERS = int(os.environ.get("OF_WORKERS", "4"))
 # previous one's PDBs -- the comparison between two dataset configurations is
 # the whole point of running it twice.
 TAG = os.environ.get("OF_TAG", "")
+# OF_HOTSPOTS=1 inserts ContactTransform, which the antibody_fv dataset config
+# deliberately omits (see its comment at the crop): the framework was meant to
+# be the only new conditioning signal, so a good result could not be ascribed
+# to hotspots instead.  That choice also means the epitope was never specified
+# to the model, which is why epitope recall came out at a median of 50% -- the
+# binder docked where shape complementarity sent it.  This knob is the A/B.
+HOTSPOTS = os.environ.get("OF_HOTSPOTS", "0") in ("1", "true", "True", "yes")
+# 0.0, not the 0.5 the dimer configs use: an ablation that drops the signal
+# half the time cannot say whether the signal works.
+HS_DROPOUT = float(os.environ.get("OF_HS_DROPOUT", "0.0"))
 SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
 KEYS = ["cent_d", "hl_ct", "clash", "sheet", "helix", "rmsd_h", "rmsd_l", "rg_h", "rg_l",
         "ag_ct", "ag_cl", "ag_d", "ep_n", "ep_rec", "ep_pre", "fw"]
@@ -331,6 +341,26 @@ def main():
         # Overfitting: the conditioning must be present every step, or the model
         # is being asked to learn the unconditional task too.
         cfg.nn.framework_dropout_prob = 0.0
+        if HOTSPOTS:
+            # Immediately after the crop, which is where the dimer configs put
+            # it and where antibody_fv.yaml reserves the slot: hotspots are
+            # chosen from interface contacts, so the crop must have settled
+            # which target residues exist before they are picked.
+            tl = list(cfg.dataset.datamodule.atom37_transforms)
+            at = next((k for k, t in enumerate(tl)
+                       if "AntibodyCroppingTransform" in str(t.get("_target_", ""))), None)
+            if at is None:
+                print("OF_HOTSPOTS=1 but AntibodyCroppingTransform is not in the transform "
+                      "list; refusing to guess where ContactTransform belongs")
+                return 2
+            tl.insert(at + 1, {
+                "_target_": "proteinfoundation.datasets.transforms.ContactTransform",
+                "cutoff": 8.0, "min_perc": 0.0, "max_perc": 0.2,
+                "contact_prob": 1.0,
+                "contact_dropout_prob": 0.0,
+                "hotspot_dropout_prob": HS_DROPOUT,
+            })
+            cfg.dataset.datamodule.atom37_transforms = tl
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device {dev}, {len(ids)} example(s), {STEPS} steps, lr {LR}, framework_dropout 0.0")
@@ -345,6 +375,7 @@ def main():
             "seeds": N_SEEDS, "sample_steps": NSTEPS_SAMPLE, "repeat": REPEAT,
             "lora_r": cfg.lora.r, "lora_alpha": cfg.lora.lora_alpha,
             "framework_dropout_prob": 0.0, "tag": TAG,
+            "hotspots": HOTSPOTS, "hotspot_dropout_prob": HS_DROPOUT if HOTSPOTS else None,
             "chain_index_offset": any(
                 "ChainIndexOffsetTransform" in str(t.get("_target_", ""))
                 for t in cfg.dataset.datamodule.atom37_transforms),
@@ -544,6 +575,19 @@ def main():
                              g["seq_true"], "real")
             print(line(f"{i} real", ref[i]))
             exp.summary({f"real/{i}/{k}": v for k, v in ref[i].items()})
+            # What the model is actually told about where to bind.  Indexed the
+            # same way as ag_ca and the epitope set, so the overlap is direct.
+            hs = g.get("hs")
+            n_hs = int(hs.sum()) if hs is not None else 0
+            if n_hs:
+                inside = len(set(np.flatnonzero(hs).tolist()) & g["epitope"])
+                print(f"  hotspots supplied: {n_hs}, of which {inside} are in the real "
+                      f"{len(g['epitope'])}-residue epitope")
+                exp.summary({f"real/{i}/hs_n": n_hs, f"real/{i}/hs_in_epitope": inside})
+            elif HOTSPOTS:
+                print("  WARNING OF_HOTSPOTS=1 but target_hotspot_mask is empty here; "
+                      "ContactTransform found no interface contacts to pick from")
+            exp.summary({f"real/{i}/hs_n": n_hs})
 
         # ---- before ----
         print(f"\nBEFORE training ({N_SEEDS} seeds; untrained adapters are an exact no-op)")
