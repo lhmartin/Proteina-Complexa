@@ -95,3 +95,26 @@ def test_retries_default_to_on_and_substitution_to_off():
     ds = make_ds()
     assert ds.load_retries == 2
     assert ds.substitute_on_failure is False
+
+
+# -- collate: skip vs raise ----------------------------------------------------
+
+
+def test_collate_raises_on_a_dead_batch_by_default():
+    # Training must not silently take a step on nothing.
+    import pytest
+
+    from proteinfoundation.datasets.structure_data import structure_collate_fn
+
+    with pytest.raises(RuntimeError, match="All samples in batch failed"):
+        structure_collate_fn([None])
+
+
+def test_collate_can_skip_a_dead_batch_instead():
+    # Validation does not substitute examples, so without this a single flaky
+    # parse during validation ends the run -- which is what happened at
+    # validation batch 43 of 100, seven hours of training away from useful.
+    from proteinfoundation.datasets.structure_data import structure_collate_fn
+
+    assert structure_collate_fn([None], skip_empty_batch=True) is None
+    assert structure_collate_fn([None, None], skip_empty_batch=True) is None

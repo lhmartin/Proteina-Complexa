@@ -412,6 +412,13 @@ class Proteina(L.LightningModule):
             dataloader_idx: 0 for length dataloader (generation), 1 for data
                 dataloader (loss), or None to infer from the batch
         """
+        # The val collate yields None for a batch whose samples all failed to
+        # parse, rather than ending the run.  Count it and move on: the number
+        # of batches that actually contributed is logged as val/n_batches, so
+        # a validation with a gap in it is visible rather than silent.
+        if batch is None or not batch:
+            self._skipped_val_batches = getattr(self, "_skipped_val_batches", 0) + 1
+            return
         if dataloader_idx is None:
             dataloader_idx = 1 if "coords_nm" in batch else 0
         if dataloader_idx == 0:
@@ -508,6 +515,7 @@ class Proteina(L.LightningModule):
             self.log("val/loss", vals.mean(), prog_bar=True, sync_dist=True)
             self.log("val/n_batches", float(len(self.validation_output_data)),
                      sync_dist=False)
+            self.log("val/skipped_batches", float(skipped), sync_dist=False)
         self.validation_output_data = []
 
     def on_validation_epoch_end_lens(self):

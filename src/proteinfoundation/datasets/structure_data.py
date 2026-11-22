@@ -637,6 +637,7 @@ def structure_collate_fn(
     batch: list[Data | None],
     pad_max_total_tokens: int | None = None,
     pad_group_priority: list[str] | None = None,
+    skip_empty_batch: bool = False,
 ) -> dict[str, Any]:
     """Collate function with generic group-based padding.
 
@@ -662,6 +663,17 @@ def structure_collate_fn(
     """
     batch = [x for x in batch if x is not None]
     if len(batch) == 0:
+        # Raising ends the run, which is right for training -- a step that
+        # trains on nothing is a bug -- but wrong for validation, where the
+        # honest response to a flaky parse is to skip the batch and report
+        # how many batches actually contributed.  At batch_size 1 "all
+        # samples failed" is simply "the one sample failed", so this is the
+        # difference between losing a 7-hour run and losing one of 100 val
+        # batches.
+        if skip_empty_batch:
+            logger.warning("structure_collate_fn: whole batch failed to load; "
+                           "skipping it")
+            return None
         raise RuntimeError("All samples in batch failed to load")
 
     first_sample = batch[0]
@@ -758,6 +770,7 @@ def structure_collate_fn(
 def make_collate_fn(
     pad_max_total_tokens: int | None = None,
     pad_group_priority: list[str] | None = None,
+    skip_empty_batch: bool = False,
 ):
     """Factory to create a collate function with optional fixed padding size.
 
@@ -793,6 +806,7 @@ def make_collate_fn(
             batch,
             pad_max_total_tokens=pad_max_total_tokens,
             pad_group_priority=pad_group_priority,
+            skip_empty_batch=skip_empty_batch,
         )
 
     return collate_fn
@@ -1011,6 +1025,10 @@ class StructureDataModule(L.LightningDataModule):
         collate_fn = make_collate_fn(
             pad_max_total_tokens=self.pad_max_total_tokens,
             pad_group_priority=self.pad_group_priority,
+            # Validation does not substitute examples -- a metric over a
+            # different set than it names is worse than a gap -- so a failed
+            # parse has to be skippable instead, or validation stays fatal.
+            skip_empty_batch=True,
         )
         return DataLoader(
             self.val_dataset,
