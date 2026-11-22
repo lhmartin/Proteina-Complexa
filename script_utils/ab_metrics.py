@@ -217,3 +217,97 @@ def line(tag, m, keys=KEYS):
 def median_of(rows, keys=KEYS):
     return {k: (float(np.nanmedian([r[k] for r in rows])) if isinstance(rows[0][k], float)
                 else int(np.nanmedian([r[k] for r in rows]))) for k in keys}
+
+
+# -- CDR diversity -------------------------------------------------------------
+
+# residue_type 0..19 in the loader's space is the 20 standard amino acids in
+# alphabetical order of their three-letter codes (0=ALA .. 19=VAL).
+AA1 = "ARNDCQEGHILKMFPSTWYV"
+CHAIN_LABEL = {0: "H", 1: "L"}
+LOOP_ORDER = ["H1", "H2", "H3", "L1", "L2", "L3"]
+
+
+def cdr_loops(cdr_id, framework_chain, n=None):
+    """{loop name: residue indices} for the six CDRs, from the sidecar labels.
+
+    `cdr_id` is 0 for framework and 1/2/3 for CDR1/2/3; `framework_chain` is 0
+    for the heavy chain and 1 for the light.  Loops absent from an example
+    (a single-domain binder has no L loops) simply do not appear.
+    """
+    cdr_id = np.asarray(cdr_id)
+    ch = np.asarray(framework_chain)
+    if n is not None:
+        cdr_id, ch = cdr_id[:n], ch[:n]
+    out = {}
+    for c_val, c_lab in CHAIN_LABEL.items():
+        for k in (1, 2, 3):
+            idx = np.flatnonzero((cdr_id == k) & (ch == c_val))
+            if idx.size:
+                out[f"{c_lab}{k}"] = idx
+    return out
+
+
+def seq_to_str(aatype, idx=None):
+    """One-letter sequence for the given residue indices."""
+    a = np.asarray(aatype)
+    if idx is not None:
+        a = a[idx]
+    return "".join(AA1[int(v)] if 0 <= int(v) < len(AA1) else "X" for v in a)
+
+
+def mean_pairwise_identity(seqs):
+    """(mean % identity over all pairs, number of unique sequences).
+
+    Identity rather than an edit distance because the designed span is fixed
+    by the framework conditioning, so every sample of a given loop has the
+    same length -- which is itself a limit on what this measures, and the
+    reason length diversity has to be reported as absent rather than as zero.
+    """
+    seqs = [s for s in seqs if s]
+    if len(seqs) < 2:
+        return float("nan"), len(seqs)
+    tot, n = 0.0, 0
+    for i in range(len(seqs)):
+        for j in range(i + 1, len(seqs)):
+            a, b = seqs[i], seqs[j]
+            m = min(len(a), len(b))
+            if m == 0:
+                continue
+            tot += sum(x == y for x, y in zip(a[:m], b[:m])) / m * 100
+            n += 1
+    return (tot / n if n else float("nan")), len(set(seqs))
+
+
+def superpose(mobile, target):
+    """Rotation and translation putting `mobile` onto `target` (Kabsch)."""
+    mc, tc = mobile.mean(0), target.mean(0)
+    V, S, W = np.linalg.svd((mobile - mc).T @ (target - tc))
+    R = V @ np.diag([1, 1, np.sign(np.linalg.det(V @ W))]) @ W
+    return R, tc, mc
+
+
+def apply_superpose(x, R, tc, mc):
+    return (x - mc) @ R + tc
+
+
+def mean_pairwise_rmsd(coords):
+    """Mean RMSD over all pairs of equally-shaped coordinate sets.
+
+    Used on loop coordinates AFTER superposing each sample on its framework,
+    so what it measures is how differently the loops are placed on a common
+    scaffold rather than how differently the whole binder is posed.
+    """
+    coords = [c for c in coords if c is not None and len(c)]
+    if len(coords) < 2:
+        return float("nan")
+    tot, n = 0.0, 0
+    for i in range(len(coords)):
+        for j in range(i + 1, len(coords)):
+            a, b = coords[i], coords[j]
+            m = min(len(a), len(b))
+            if m == 0:
+                continue
+            tot += float(np.sqrt(((a[:m] - b[:m]) ** 2).sum(1).mean()))
+            n += 1
+    return tot / n if n else float("nan")
