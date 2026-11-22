@@ -507,6 +507,12 @@ class Proteina(L.LightningModule):
         # run that validated produced no validation metric at all -- and the
         # held-out loss is the only thing standing between "the training loss
         # went down" and "the model generalises".
+        skipped = getattr(self, "_skipped_val_batches", 0)
+        if skipped:
+            logger.warning(
+                f"validation skipped {skipped} batch(es) whose samples failed to "
+                "parse; val/loss is over the batches that did load")
+        self._skipped_val_batches = 0
         if self.validation_output_data:
             # On self.device, not CPU: sync_dist reduces across ranks and a
             # CPU tensor has no backend associated with it outside gloo.
