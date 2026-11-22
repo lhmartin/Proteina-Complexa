@@ -55,7 +55,14 @@ NSTEPS_SAMPLE = int(os.environ.get("EV_SAMPLE_STEPS", "400"))
 LIMIT = int(os.environ.get("EV_N", "0"))
 TAG = os.environ.get("EV_TAG", "")
 WORKERS = int(os.environ.get("EV_WORKERS", "0"))
-SPLIT_DIR = os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet")
+# EV_SPLIT_DIR points at a snapshot.  The live dataset is rebuilt by the
+# corpus pipeline, and an evaluation that reads it can lose its structures
+# halfway through -- which has now happened three times, once mid-eval, where
+# it silently reduced a 14-example hold-out to 9 and produced a number for a
+# split that was not the split it named.
+SPLIT_DIR = os.environ.get(
+    "EV_SPLIT_DIR",
+    os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet"))
 
 
 def main():
