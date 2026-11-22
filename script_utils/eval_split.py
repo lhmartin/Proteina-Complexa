@@ -113,6 +113,13 @@ def main():
         # Conditioning must be present for every evaluated sample; dropout
         # here would score the unconditional task instead.
         cfg.nn.framework_dropout_prob = 0.0
+        # A snapshot carries its own sidecar; point the transform at it rather
+        # than at the live corpus, which may no longer exist.
+        sc = os.path.join(SPLIT_DIR, "framework_sidecar.parquet")
+        if os.path.exists(sc):
+            for t in cfg.dataset.datamodule.atom37_transforms:
+                if "FrameworkSidecarTransform" in str(t.get("_target_", "")):
+                    t["sidecar_path"] = sc
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     trained = bool(LORA_PATH)

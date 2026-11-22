@@ -31,6 +31,31 @@ import shutil
 import sys
 
 
+SIDECAR_NAME = "framework_sidecar.parquet"
+
+
+def copy_sidecar(dest: str, split_dir: str, explicit: str | None = None) -> str | None:
+    """Copy the framework sidecar beside the splits.
+
+    `FrameworkSidecarTransform` needs it and is configured with
+    require_match=True, so a snapshot without it is not actually a snapshot:
+    the live corpus was replaced and three evaluation arms died on a missing
+    sidecar even though their own parquets and structures were intact.
+    """
+    candidates = [explicit] if explicit else []
+    candidates += [
+        os.path.join(os.path.dirname(split_dir.rstrip("/")), "sidecars", SIDECAR_NAME),
+        os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "sidecars", SIDECAR_NAME),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            dst = os.path.join(dest, SIDECAR_NAME)
+            if not os.path.exists(dst):
+                shutil.copy2(c, dst)
+            return dst
+    return None
+
+
 def snapshot(dest: str, split_dir: str, splits) -> int:
     import pandas as pd
 
@@ -77,6 +102,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("dest", help="directory to write the snapshot into")
     ap.add_argument("--splits", default="train,val,test")
+    ap.add_argument("--sidecar", default=None,
+                    help="path to framework_sidecar.parquet; found automatically "
+                         "beside the splits or under DATA_PATH when omitted")
     ap.add_argument("--split-dir",
                     default=os.path.join(os.environ.get("DATA_PATH", "data"),
                                          "abdata", "parquet"))
@@ -94,7 +122,11 @@ def main(argv=None):
     splits = [s.strip() for s in args.splits.split(",") if s.strip()]
     print(f"snapshotting {', '.join(splits)} into {args.dest}")
     rows, files = snapshot(args.dest, args.split_dir, splits)
+    sc = copy_sidecar(args.dest, args.split_dir, args.sidecar)
     print(f"{rows} rows, {files} structures copied")
+    print(f"sidecar: {sc}" if sc else
+          "sidecar: NOT FOUND -- the snapshot is incomplete and "
+          "FrameworkSidecarTransform will fail on it")
     print(f"\npoint a run at it with:\n"
           f"  dataset.datamodule.metadata_file={os.path.abspath(args.dest)}/train.parquet\n"
           f"  dataset.datamodule.val_metadata_file={os.path.abspath(args.dest)}/val.parquet")
