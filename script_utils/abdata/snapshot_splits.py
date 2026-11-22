@@ -49,7 +49,9 @@ def copy_sidecar(dest: str, split_dir: str, explicit: str | None = None) -> str 
     ]
     for c in candidates:
         if c and os.path.exists(c):
-            dst = os.path.join(dest, SIDECAR_NAME)
+            sc_dir = os.path.join(dest, "sidecars")
+            os.makedirs(sc_dir, exist_ok=True)
+            dst = os.path.join(sc_dir, SIDECAR_NAME)
             if not os.path.exists(dst):
                 shutil.copy2(c, dst)
             return dst
@@ -59,8 +61,13 @@ def copy_sidecar(dest: str, split_dir: str, explicit: str | None = None) -> str 
 def snapshot(dest: str, split_dir: str, splits) -> int:
     import pandas as pd
 
+    # Same layout as the corpus (parquet/, sidecars/, structures/), so a
+    # snapshot is a drop-in ABDATA_DIR rather than a special case needing its
+    # own overrides.
     struct_dir = os.path.join(dest, "structures")
+    parquet_dir = os.path.join(dest, "parquet")
     os.makedirs(struct_dir, exist_ok=True)
+    os.makedirs(parquet_dir, exist_ok=True)
     total_rows = total_files = 0
 
     for split in splits:
@@ -71,7 +78,7 @@ def snapshot(dest: str, split_dir: str, splits) -> int:
         df = pd.read_parquet(src)
         if df.empty:
             print(f"  {split}: empty, nothing to snapshot")
-            df.to_parquet(os.path.join(dest, f"{split}.parquet"), index=False)
+            df.to_parquet(os.path.join(parquet_dir, f"{split}.parquet"), index=False)
             continue
         missing = []
         for n, r in df.iterrows():
@@ -91,7 +98,7 @@ def snapshot(dest: str, split_dir: str, splits) -> int:
             print(f"  {split}: {len(missing)} structure(s) missing from the live "
                   f"corpus, e.g. {missing[:3]}")
             df = df[~df.example_id.isin(missing)]
-        df.to_parquet(os.path.join(dest, f"{split}.parquet"), index=False)
+        df.to_parquet(os.path.join(parquet_dir, f"{split}.parquet"), index=False)
         total_rows += len(df)
         print(f"  {split}: {len(df)} rows")
 
@@ -113,7 +120,7 @@ def main(argv=None):
     if not os.environ.get("DATA_PATH"):
         print("DATA_PATH is not set; run `source env.sh` or export it first")
         return 2
-    if os.path.exists(os.path.join(args.dest, "train.parquet")):
+    if os.path.exists(os.path.join(args.dest, "parquet", "train.parquet")):
         print(f"{args.dest} already holds a snapshot; refusing to overwrite it "
               "(a run may be using it)")
         return 1
@@ -128,8 +135,7 @@ def main(argv=None):
           "sidecar: NOT FOUND -- the snapshot is incomplete and "
           "FrameworkSidecarTransform will fail on it")
     print(f"\npoint a run at it with:\n"
-          f"  dataset.datamodule.metadata_file={os.path.abspath(args.dest)}/train.parquet\n"
-          f"  dataset.datamodule.val_metadata_file={os.path.abspath(args.dest)}/val.parquet")
+          f"  ABDATA_DIR={os.path.abspath(args.dest)}")
     return 0
 
 

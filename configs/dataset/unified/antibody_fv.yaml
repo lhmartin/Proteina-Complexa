@@ -28,13 +28,24 @@ datamodule:
   # Two parquets rather than a positional split.  With val_metadata_file unset
   # the module splits on iloc[:n_train], which is fine for a million-row corpus
   # and not fine for a few hundred antibody complexes.
-  metadata_file: ${oc.env:DATA_PATH}/abdata/parquet/train.parquet
-  val_metadata_file: ${oc.env:DATA_PATH}/abdata/parquet/val.parquet
+  # ABDATA_DIR names the corpus so a rename does not break the recipe: the
+  # build directory has been abdata and is now abdata_full, and every path
+  # here followed it.  Override the whole directory in one place --
+  #   ABDATA_DIR=/path/to/runs/<snapshot>
+  # -- or point individual files at a snapshot on the command line.
+  metadata_file: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/parquet/train.parquet
+  val_metadata_file: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/parquet/val.parquet
   base_dir: ""  # paths in the parquet are absolute
   path_column: path
   id_column: example_id
 
-  batch_size: 4
+  # 1, measured rather than chosen.  structure_collate_fn pads every sample to
+  # the longest in its batch, so a batch of 2 costs twice the LARGER sample
+  # rather than twice the average: on a 16 GB card batch 2 ran 0.520 s per
+  # example against 0.427 at batch 1 -- slower per example AND 10.0 GiB peak
+  # against 5.98 -- and batch 4 did not fit at all.  Raise it only after
+  # re-measuring with script_utils/batch_size_probe.py on the target GPU.
+  batch_size: 1
   num_workers: 8
   pin_memory: true
 
@@ -64,7 +75,7 @@ datamodule:
     # per-residue masks ride through the crop for free and key resolution
     # happens once, against the whole structure.
     - _target_: proteinfoundation.datasets.antibody_transforms.FrameworkSidecarTransform
-      sidecar_path: ${oc.env:DATA_PATH}/abdata/sidecars/framework_sidecar.parquet
+      sidecar_path: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/sidecars/framework_sidecar.parquet
       verify_identity: true
       require_match: true
 

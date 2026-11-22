@@ -80,7 +80,11 @@ def main():
     from proteinfoundation.utils.lora_utils import replace_lora_layers
     from proteinfoundation.utils.sample_utils import sample_formatting
 
-    split_p = os.path.join(SPLIT_DIR, f"{SPLIT}.parquet")
+    # Accept either layout: a corpus / new snapshot (parquet/<split>.parquet)
+    # or an older flat snapshot (<split>.parquet).
+    split_p = os.path.join(SPLIT_DIR, "parquet", f"{SPLIT}.parquet")
+    if not os.path.exists(split_p):
+        split_p = os.path.join(SPLIT_DIR, f"{SPLIT}.parquet")
     meta = pd.read_parquet(split_p)
     if meta.empty:
         print(f"{SPLIT}.parquet is empty; carve a hold-out first "
@@ -115,8 +119,11 @@ def main():
         cfg.nn.framework_dropout_prob = 0.0
         # A snapshot carries its own sidecar; point the transform at it rather
         # than at the live corpus, which may no longer exist.
-        sc = os.path.join(SPLIT_DIR, "framework_sidecar.parquet")
-        if os.path.exists(sc):
+        sc = next((c for c in (
+            os.path.join(SPLIT_DIR, "sidecars", "framework_sidecar.parquet"),
+            os.path.join(SPLIT_DIR, "framework_sidecar.parquet"))
+            if os.path.exists(c)), None)
+        if sc:
             for t in cfg.dataset.datamodule.atom37_transforms:
                 if "FrameworkSidecarTransform" in str(t.get("_target_", "")):
                     t["sidecar_path"] = sc
