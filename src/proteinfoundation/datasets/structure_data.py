@@ -236,6 +236,16 @@ class StructureDataset(Dataset):
         filters: list[str] | None = None,
         columns_to_load: list[str] | None = None,
         is_inference: bool = False,
+        # Structure parsing is not reliably deterministic in this stack: an
+        # example that loads 60/60 times serially has been seen to fail once
+        # under 4 dataloader workers, producing an atomize token where the
+        # sidecar expects a residue.  At batch_size 1 a single such failure
+        # ends the run, so one bad draw in 3447 cost a 7-hour job 6 minutes in.
+        load_retries: int = 2,
+        # Substitution changes which example a step sees, which is right for
+        # training and WRONG for evaluation -- scoring a different complex than
+        # the one named is worse than failing.  Off unless asked for.
+        substitute_on_failure: bool = False,
         **pipeline_kwargs,
     ):
         self.base_dir = Path(base_dir) if base_dir else None
@@ -246,6 +256,8 @@ class StructureDataset(Dataset):
         self.use_parse = use_parse
         self.parser_args = parser_args or {}
         self.pipeline_kwargs = pipeline_kwargs
+        self.load_retries = max(0, int(load_retries))
+        self.substitute_on_failure = bool(substitute_on_failure)
 
         # Build the atomarray transform - either from pipeline or list
         if pipeline_target is not None:
@@ -298,6 +310,41 @@ class StructureDataset(Dataset):
         return Path(path)
 
     def __getitem__(self, idx: int) -> Data | None:
+        """Load one example, retrying and optionally substituting on failure.
+
+        See `load_retries` / `substitute_on_failure` in __init__ for why this
+        is not simply `_load_one`.
+        """
+        for attempt in range(self.load_retries + 1):
+            out = self._load_one(idx)
+            if out is not None:
+                if attempt:
+                    logger.warning(
+                        f"StructureDataset: index {idx} loaded on attempt "
+                        f"{attempt + 1}; the first {attempt} failed, which means "
+                        "parsing here is not deterministic")
+                return out
+        if not self.substitute_on_failure:
+            return None
+        # Neighbouring indices rather than random ones, so a run that
+        # substitutes is still reproducible from its seed.
+        n = len(self.metadata)
+        for step in range(1, min(n, 16)):
+            j = (idx + step) % n
+            out = self._load_one(j)
+            if out is not None:
+                logger.warning(
+                    f"StructureDataset: index {idx} "
+                    f"({self.metadata.iloc[idx].get(self.id_column, idx)}) failed "
+                    f"{self.load_retries + 1} times; substituting index {j} "
+                    f"({self.metadata.iloc[j].get(self.id_column, j)}) to keep the "
+                    "run alive. This step trains on a DIFFERENT example than the "
+                    "sampler chose.")
+                return out
+        logger.error(f"StructureDataset: index {idx} and 15 neighbours all failed")
+        return None
+
+    def _load_one(self, idx: int) -> Data | None:
         row = self.metadata.iloc[idx]
         path = self._construct_path(row)
         sample_id = row.get(self.id_column, str(idx))
@@ -341,9 +388,18 @@ class StructureDataset(Dataset):
             return None
         # Convert to atom37
         data = atomarray_to_atom37(atom_array, sample_id=str(sample_id), atomworks_data=data)
-        # Apply atom37 transforms
-        for transform in self.atom37_transforms:
-            data = transform(data)
+        # Apply atom37 transforms.  Wrapped like the stages above it: an
+        # exception here (a sidecar mismatch, an unexpected token) otherwise
+        # propagates out of the worker and ends the run, where every other
+        # failure in this method yields None and is handled by the collate.
+        try:
+            for transform in self.atom37_transforms:
+                data = transform(data)
+        except Exception as e:
+            logger.warning(
+                f"StructureDataset:__getitem__: atom37 transform failed for "
+                f"{sample_id}: {e}")
+            return None
 
         return data
 
@@ -784,6 +840,10 @@ class StructureDataModule(L.LightningDataModule):
         cluster_sampling_mode: str = "cluster-random",
         cluster_sampling_shuffle: bool = True,
         cluster_sampling_seed: int = 0,
+        # Resilience to non-deterministic structure parsing; see
+        # StructureDataset.__init__ for the measurement behind the defaults.
+        load_retries: int = 2,
+        substitute_on_failure: bool = False,
         **pipeline_kwargs,
     ):
         super().__init__()
@@ -813,6 +873,8 @@ class StructureDataModule(L.LightningDataModule):
         self.cluster_sampling_mode = cluster_sampling_mode
         self.cluster_sampling_shuffle = cluster_sampling_shuffle
         self.cluster_sampling_seed = cluster_sampling_seed
+        self.load_retries = load_retries
+        self.substitute_on_failure = substitute_on_failure
         self.pipeline_kwargs = pipeline_kwargs
 
         self.train_dataset = None
@@ -875,6 +937,13 @@ class StructureDataModule(L.LightningDataModule):
             use_parse=self.use_parse,
             parser_args=self.parser_args,
             is_inference=False,
+            load_retries=self.load_retries,
+            # Training only: a substituted example keeps a long run alive,
+            # which is the right trade when the alternative is losing hours to
+            # one flaky parse.  Validation must never substitute -- a val loss
+            # computed over a different set of complexes than it names is a
+            # silently wrong number.
+            substitute_on_failure=self.substitute_on_failure,
             **self.pipeline_kwargs,
         )
 
@@ -891,6 +960,8 @@ class StructureDataModule(L.LightningDataModule):
                 use_parse=self.use_parse,
                 parser_args=self.parser_args,
                 is_inference=True,  # Val uses inference mode
+                load_retries=self.load_retries,
+                substitute_on_failure=False,
                 **self.pipeline_kwargs,
             )
 

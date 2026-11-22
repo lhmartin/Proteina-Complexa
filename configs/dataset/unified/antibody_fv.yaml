@@ -47,6 +47,16 @@ datamodule:
   # re-measuring with script_utils/batch_size_probe.py on the target GPU.
   batch_size: 1
   num_workers: 8
+
+  # Structure parsing here is not reliably deterministic: an example that
+  # loads 60/60 times serially has failed once under 4 workers, producing an
+  # atomize token where the sidecar expected a residue.  At batch_size 1 one
+  # such draw ends the run -- it cost a 7-hour job 6 minutes in.  Retry, then
+  # substitute a neighbouring example rather than die.  Substitution applies
+  # to TRAINING only; validation never substitutes, because a val loss over a
+  # different set of complexes than it names is a silently wrong number.
+  load_retries: 2
+  substitute_on_failure: true
   pin_memory: true
 
   # Cluster-balanced sampling over antigen homology groups (stage 7 writes the
