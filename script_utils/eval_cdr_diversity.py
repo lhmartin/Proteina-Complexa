@@ -53,10 +53,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from script_utils.ab_metrics import (  # noqa: E402
     LOOP_ORDER,
     apply_superpose,
-    cdr_loops,
+    comparable_group_key,
     geometry_from_cond,
+    loops_from_cond,
     mean_pairwise_identity,
+    mean_pairwise_pss,
     mean_pairwise_rmsd,
+    mean_pairwise_rmsd_self_aligned,
     score,
     seq_to_str,
     superpose,
@@ -74,20 +77,6 @@ WORKERS = int(os.environ.get("CD_WORKERS", "0"))
 SPLIT_DIR = os.environ.get(
     "CD_SPLIT_DIR",
     os.path.join(os.environ.get("DATA_PATH", "data"), "abdata", "parquet"))
-
-
-def loops_from_cond(cond, n):
-    """{loop: indices} on the binder axis, from the sidecar's CDR labels.
-
-    `framework_chain_full`, not `framework_chain`: the latter lives on the
-    COMPACTED framework axis (160 of 227 residues for a paired Fv) while
-    cdr_id is per binder residue, and pairing them silently compares two
-    different axes.
-    """
-    if "framework_cdr_id" not in cond or "framework_chain_full" not in cond:
-        return {}
-    return cdr_loops(cond["framework_cdr_id"][0].cpu().numpy(),
-                     cond["framework_chain_full"][0].cpu().numpy(), n=n)
 
 
 def framework_idx(cond, n):
@@ -210,6 +199,13 @@ def main():
                 print(f"  {i}: SKIPPED (no CDR labels)")
                 continue
             fw_i = framework_idx(cond, n)
+            # Origin-1 groups comparable designs by (target, CDR lengths,
+            # framework length) before pooling pairwise RMSDs, because pooling
+            # across different loop lengths adds a length effect that is not
+            # conformational diversity.  One conditioning batch per target
+            # means each of our targets IS one such group; the key is recorded
+            # so several targets sharing a configuration can be pooled.
+            gkey = comparable_group_key(loops, len(fw_i))
             real_ca = cond["coords_nm"][0][:n, 1, :].cpu().numpy() * 10.0
             real_seq = g["seq_true"]
 
@@ -265,6 +261,15 @@ def main():
                         else:
                             aligned.append(ca[idx])
                     rmsd = mean_pairwise_rmsd(aligned)
+                    # Origin-1's two frames, beside our framework-aligned one.
+                    # antigen-aligned needs no superposition: the antigen is
+                    # identical conditioning across every sample, so they are
+                    # already in a common frame, and aligning again would
+                    # remove the pose difference the metric is measuring.
+                    raw = [s["c37"][:, 1, :][idx] for s in subset]
+                    rmsd_ag = mean_pairwise_rmsd(raw)
+                    rmsd_self = mean_pairwise_rmsd_self_aligned(raw)
+                    pss_v, frac_u = mean_pairwise_pss(seqs)
                     real_s = seq_to_str(real_seq, idx)
                     recov = float(np.mean([
                         sum(a == b for a, b in zip(s, real_s)) / max(len(real_s), 1) * 100
@@ -275,12 +280,18 @@ def main():
                         "identity_pct": round(ident, 2) if ident == ident else "",
                         "n_unique": uniq,
                         "loop_rmsd_A": round(rmsd, 3) if rmsd == rmsd else "",
+                        "pss": round(pss_v, 4) if pss_v == pss_v else "",
+                        "frac_unique": round(frac_u, 4) if frac_u == frac_u else "",
+                        "rmsd_self_A": round(rmsd_self, 3) if rmsd_self == rmsd_self else "",
+                        "rmsd_ag_A": round(rmsd_ag, 3) if rmsd_ag == rmsd_ag else "",
+                        "group": "|".join(str(x) for x in gkey),
                         "recovery_pct": round(recov, 2),
                     })
                     if label == "all":
                         print(f"  {loop} (len {len(idx):2d}): identity {ident:5.1f}%  "
-                              f"unique {uniq:2d}/{len(subset):2d}  "
-                              f"loop RMSD {rmsd:5.2f} A  recovery {recov:5.1f}%")
+                              f"PSS {pss_v:4.2f}  unique {uniq:2d}/{len(subset):2d}  "
+                              f"RMSD fw {rmsd:5.2f} self {rmsd_self:5.2f} "
+                              f"ag {rmsd_ag:5.2f} A  recovery {recov:5.1f}%")
             per_example[i] = {"n_good": len(good), "n": len(samples)}
 
         if not rows:
@@ -318,16 +329,34 @@ def main():
                     return float(np.mean(v)) if v else float("nan")
                 ident, uniq = _m("identity_pct"), _m("n_unique")
                 rms, rec = _m("loop_rmsd_A"), _m("recovery_pct")
+                pss_v, frac_u = _m("pss"), _m("frac_unique")
+                r_self, r_ag = _m("rmsd_self_A"), _m("rmsd_ag_A")
                 ns = int(np.sum([r["n_samples"] for r in sel]))
-                print(f"{loop:6} {ident:8.1f}% {uniq:8.1f} {rms:8.2f}A {rec:8.1f}% {ns:4d}")
+                print(f"{loop:6} {ident:8.1f}% {uniq:8.1f} {rms:8.2f}A {rec:8.1f}% {ns:4d}"
+                      f"   | PSS {pss_v:5.2f}  fracU {frac_u:5.2f}  "
+                      f"self {r_self:5.2f}A  ag {r_ag:5.2f}A")
                 summary.update({f"cdr/{label}/{loop}/identity_pct": ident,
                                 f"cdr/{label}/{loop}/n_unique": uniq,
                                 f"cdr/{label}/{loop}/loop_rmsd_A": rms,
-                                f"cdr/{label}/{loop}/recovery_pct": rec})
+                                f"cdr/{label}/{loop}/recovery_pct": rec,
+                                f"cdr/{label}/{loop}/pss": pss_v,
+                                f"cdr/{label}/{loop}/frac_unique": frac_u,
+                                f"cdr/{label}/{loop}/rmsd_self_A": r_self,
+                                f"cdr/{label}/{loop}/rmsd_ag_A": r_ag})
         exp.summary(summary)
         exp.summary({"cdr/n_targets": len(per_example),
                      "cdr/n_good_total": sum(v["n_good"] for v in per_example.values()),
                      "cdr/n_samples_total": sum(v["n"] for v in per_example.values())})
+        # Origin-1's reference values, so a reader can place ours without
+        # going to the paper.  Theirs are HCDR3 only.
+        print("\n--- Origin-1 reference (Levine et al. 2026, Supp Tables 2-4; HCDR3) ---")
+        print("  target-level : AbsciGen PSS 0.46, fracU 1.00 | RFantibody PSS 0.20, fracU 1.00")
+        print("  self-aligned : AbsciGen 1.09 A | RFantibody 1.57 A   (higher = more diverse)")
+        print("  antigen-align: AbsciGen 4.18 A | RFantibody 5.06 A   (higher = more diverse)")
+        print("  Our PSS/fracU are TARGET-LEVEL.  Their structure-level column has no")
+        print("  analogue here: it resamples sequences for a FIXED backbone, and this")
+        print("  model designs structure and sequence jointly, so a seed changes both.")
+        print("  Reported as unavailable rather than as the target-level number twice.")
         print("\nIdentity near 100% means the model writes the same loop every time.")
         print("Lengths are FIXED by the framework conditioning, so length diversity "
               "is absent by construction, not measured as zero.")

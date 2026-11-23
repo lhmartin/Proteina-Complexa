@@ -45,7 +45,18 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from script_utils.ab_metrics import KEYS, geometry_from_cond, line, median_of, score  # noqa: E402
+from script_utils.ab_metrics import (  # noqa: E402
+    KEYS,
+    ORIGIN1_KEYS,
+    aggregate_targets,
+    geometry_from_cond,
+    line,
+    loops_from_cond,
+    median_of,
+    origin1_metrics,
+    score,
+    success_fraction,
+)
 from script_utils.exp_logging import ExpRun  # noqa: E402
 
 SPLIT = os.environ.get("EV_SPLIT", "test")
@@ -179,7 +190,7 @@ def main():
 
         sampling_cfg = OmegaConf.load("./configs/pipeline/model_sampling.yaml")
 
-        def sample(i, cond, g, tag):
+        def sample(i, cond, g, tag, loops):
             rows = []
             for seed in range(N_SEEDS):
                 batch = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in cond.items()}
@@ -205,9 +216,14 @@ def main():
                     )
                 c37 = prots["coors"][0].detach().cpu().numpy()[:g["n"]]
                 aat = prots["residue_type"][0].long().cpu().numpy()[:g["n"]]
-                m = score(c37, aat, g, os.path.join(out, i), f"{tag}_seed{seed}")
+                ex_dir = os.path.join(out, i)
+                m = score(c37, aat, g, ex_dir, f"{tag}_seed{seed}")
+                # Must come after `score`, which is what writes the PDBs DockQ
+                # reads, and after the real pass, which writes the native.
+                m.update(origin1_metrics(c37, g, aat, loops, ex_dir, f"{tag}_seed{seed}"))
                 rows.append(m)
                 print(line(f"{i} {tag} s{seed}", m))
+                print(line(f"{i} {tag} s{seed}", m, keys=ORIGIN1_KEYS))
             return rows
 
         ref, gen_rows, skipped = {}, {}, []
@@ -230,10 +246,16 @@ def main():
                 continue
             # The real complex first: it defines the epitope every generated
             # sample is then scored against.
-            ref[i] = score(cond["coords_nm"][0][:g["n"]].cpu().numpy() * 10.0,
-                           g["seq_true"], g, os.path.join(out, i), "real", is_real=True)
+            loops = loops_from_cond(cond, g["n"])
+            real_c37 = cond["coords_nm"][0][:g["n"]].cpu().numpy() * 10.0
+            ref[i] = score(real_c37, g["seq_true"], g, os.path.join(out, i),
+                           "real", is_real=True)
+            ref[i].update(origin1_metrics(real_c37, g, g["seq_true"], loops,
+                                          os.path.join(out, i), "real"))
             print(line(f"{i} real", ref[i]))
-            gen_rows[i] = sample(i, cond, g, "gen")
+            if not loops:
+                print(f"  {i}: no CDR labels, per-loop metrics unavailable")
+            gen_rows[i] = sample(i, cond, g, "gen", loops)
             print(line(f"{i} gen MEDIAN", median_of(gen_rows[i])))
 
         done = [i for i in ids if i in gen_rows]
@@ -243,11 +265,11 @@ def main():
 
         with open(os.path.join(out, "summary.csv"), "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["example_id", "phase", "seed"] + KEYS)
+            w.writerow(["example_id", "phase", "seed"] + KEYS + ORIGIN1_KEYS)
             for i in done:
-                w.writerow([i, "real", ""] + [ref[i][k] for k in KEYS])
+                w.writerow([i, "real", ""] + [ref[i][k] for k in KEYS + ORIGIN1_KEYS])
                 for s, m in enumerate(gen_rows[i]):
-                    w.writerow([i, "gen", s] + [m[k] for k in KEYS])
+                    w.writerow([i, "gen", s] + [m[k] for k in KEYS + ORIGIN1_KEYS])
 
         print(f"\n=== {SPLIT}: {len(done)} examples x {N_SEEDS} seeds, "
               f"{'trained adapters' if trained else 'untrained baseline'} ===")
@@ -281,6 +303,36 @@ def main():
             print(f"  epitope recall over {len(all_rec)} samples: "
                   f"median {np.nanmedian(all_rec):.0f}%, min {np.nanmin(all_rec):.0f}%, "
                   f"max {np.nanmax(all_rec):.0f}%; {hit}/{len(all_rec)} recover half")
+        # Origin-1-comparable block, in THEIR aggregation: reduce within each
+        # target, then average across targets, so every target weighs the same
+        # regardless of how many samples it contributed.  Their supervised
+        # benchmark (Levine et al. 2026, Supp Table 1) reports, for AbsciGen
+        # vs RFantibody: HCDR3 RMSD min 3.256/6.432 and median 8.166/13.632 A;
+        # DockQ min 0.509/0.367 and median 0.235/0.128; DockQ success 95.5%/
+        # 77.3%; HCDR3 AAR min 0.647/0.371 and median 0.401/0.117.  Their
+        # "min"/"max" is the best sample per target, so the comparable
+        # direction differs per metric and is labelled below.
+        o_best = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="min")
+        o_bestmax = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="max")
+        o_med = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="median")
+        succ, hits, tot = success_fraction(gen_rows, "dockq", 0.23, how="max")
+        print(f"\n--- Origin-1 comparable ({len(done)} targets, "
+              "per-target reduce then average) ---")
+        print(f"{'metric':16} {'best/target':>12} {'median/target':>14}")
+        for k, lab, hi in (("h3_rmsd_ag", "HCDR3 RMSD A", False),
+                           ("h3_rmsd_self", "H3 RMSD self A", False),
+                           ("fw_rmsd_ag", "fw RMSD A", False),
+                           ("dockq", "DockQ", True),
+                           ("aar_h3", "HCDR3 AAR %", True),
+                           ("aar_mean", "all-CDR AAR %", True)):
+            best = o_bestmax[k] if hi else o_best[k]
+            print(f"{lab:16} {best:12.3f} {o_med[k]:14.3f}")
+        print(f"{'DockQ success':16} {succ:11.1f}%  ({hits}/{tot} targets with "
+              "per-target max DockQ > 0.23)")
+        print("  DockQ/H3 RMSD are antigen-aligned: our antigen is identical "
+              "conditioning in\n  both structures, so no superposition is applied "
+              "and pose error is preserved.")
+
         if skipped:
             print(f"  skipped {len(skipped)}: " + ", ".join(f"{i} ({w})" for i, w in skipped))
 
@@ -289,6 +341,10 @@ def main():
                      f"{SPLIT}/n_examples": len(done),
                      f"{SPLIT}/n_skipped": len(skipped)})
         exp.summary({f"{SPLIT}/median/{k}": v for k, v in med.items()})
+        exp.summary({f"{SPLIT}/origin1/median_{k}": v for k, v in o_med.items()})
+        exp.summary({f"{SPLIT}/origin1/best_{k}": v for k, v in o_bestmax.items()})
+        exp.summary({f"{SPLIT}/origin1/dockq_success_pct": succ,
+                     f"{SPLIT}/origin1/dockq_success_targets": hits})
         if all_rec and not np.isnan(all_rec).all():
             exp.summary({
                 f"{SPLIT}/epitope_median_recall": float(np.nanmedian(all_rec)),
