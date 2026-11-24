@@ -66,7 +66,7 @@ import numpy as np  # noqa: E402
 
 AF2_DIR = os.environ.get("IP_AF2_DIR", os.path.join(ROOT, "community_models", "ckpts", "AF2"))
 MODELS = [m for m in os.environ.get("IP_MODELS", "model_2_multimer_v3").split(",") if m]
-RECYCLES = int(os.environ.get("IP_RECYCLES", "1"))
+RECYCLES = int(os.environ.get("IP_RECYCLES", "3"))
 LIMIT = int(os.environ.get("IP_N", "0"))
 AB_CHAINS = [c.strip() for c in os.environ.get("IP_AB_CHAINS", "H,L").split(",") if c.strip()]
 PDB_DIR = os.environ.get("IP_DIR", "")
@@ -125,8 +125,17 @@ def collapse_asym(asym_id, chain_ids, ab_chains):
 def score_one(af, pdb_path, chain_ids):
     """{ptm, iptm, iptm_ab, absci_score, plddt, i_plddt} for one complex."""
     af.prep_inputs(pdb_filename=pdb_path, chain=",".join(chain_ids))
-    aux = af.predict(models=MODELS, num_recycles=RECYCLES,
+    # set_seq is NOT optional.  prep_inputs supplies the STRUCTURE; in a design
+    # protocol the sequence is a learned parameter that starts random, so
+    # predict() without this folds a random sequence and reports it as the
+    # complex's score -- it scored a real crystal complex at pLDDT 31.8 and
+    # ipTM 0.083, which is how the omission was caught.
+    af.set_seq(mode="wildtype")
+    aux = af.predict(seq=af._wt_aatype, models=MODELS, num_recycles=RECYCLES,
                      return_aux=True, verbose=False)
+    # A native complex that folds badly means the call is wrong, not that the
+    # complex is bad; surfaced rather than written silently to the CSV.
+
     outputs = aux["debug"]["outputs"]
     inputs = aux["debug"]["inputs"]
     asym_id = np.asarray(inputs["asym_id"])
@@ -175,9 +184,28 @@ def main():
     print(f"models {MODELS}, {RECYCLES} recycle(s), {len(paths)} complex(es), "
           f"antibody chains {AB_CHAINS}")
 
-    # debug=True is what exposes the raw PAE head, which the antibody-aligned
+    # use_templates=True is load-bearing, not a tuning knob.  AlphaFold cannot
+    # fold an antibody from sequence alone -- it is MSA-dependent, which is the
+    # reason IgFold and ABodyBuilder exist -- and without a template every
+    # configuration failed identically: a NATIVE complex scored pLDDT 31-38 and
+    # ipTM 0.07 across CPU and GPU, fp32 and bf16, monomer and multimer, 0 and
+    # 3 recycles.  With the structure as a template the same native complex
+    # scores pLDDT 92.9, pTM 0.903, ipTM 0.865.  The template is what stands in
+    # for the missing MSA, and it is also what AbsciBind does: AF_Unmasked is a
+    # template-based protocol, and this repo's own refolding path
+    # (utils/colabdesign_utils.py) likewise runs templates with an initial guess.
+    #
+    # The consequence to keep in view: scoring a design against its own
+    # backbone is partly self-fulfilling, so an absolute ipTM here is not
+    # evidence a design binds.  What it supports is RANKING designs scored
+    # identically, which is how Origin-1 uses it too.
+    #
+    # debug=True exposes the raw PAE head, which the antibody-aligned
     # rescoring needs; use_multimer=True selects the AFM v2.3 config.
+    # use_bfloat16 must be passed HERE -- set_args() silently refuses it after
+    # construction, printing "ERROR: the following args were not set".
     af = mk_af_model(protocol="fixbb", use_multimer=True, debug=True,
+                     use_templates=True, use_bfloat16=False,
                      data_dir=AF2_DIR)
 
     out_csv = OUT or os.path.join(PDB_DIR or ".", "iptm_scores.csv")
@@ -192,6 +220,14 @@ def main():
             continue
         rel = os.path.relpath(p, PDB_DIR or ROOT)
         m["pdb"] = rel
+        # A native complex is the one case where we know the right answer:
+        # AlphaFold should be confident about a solved structure's own
+        # sequence.  If it is not, the call is misconfigured and every design
+        # score in the run is meaningless, so say so rather than tabulate it.
+        if os.path.basename(p).startswith("real") and m["plddt"] < 70:
+            print(f"    WARNING: {rel} is a NATIVE complex and folded at pLDDT "
+                  f"{m['plddt']:.1f}.  Expect >70; below that the scorer is "
+                  "misconfigured and the design scores in this run are not usable.")
         rows.append(m)
         print(f"  {rel:58s} ptm {m['ptm']:.3f}  ipTM {m['iptm']:.3f}  "
               f"ipTM_ab {m['iptm_ab']:.3f}  AbsciBindScore {m['absci_score']:.3f}  "
@@ -211,14 +247,23 @@ def main():
 
     sc = [r["absci_score"] for r in rows if r["absci_score"] == r["absci_score"]]
     if sc:
-        ge = sum(1 for v in sc if v >= 0.5)
         print(f"\nAbsciBind Score over {len(sc)} complexes: "
-              f"mean {np.mean(sc):.3f} +/- {np.std(sc):.3f}, "
-              f"{ge}/{len(sc)} ({ge / len(sc) * 100:.2f}%) at >= 0.5")
-        print("  Origin-1, same statistic: AbsciGen 0.422 +/- 0.116 / 28.37%; "
-              "RFantibody 0.270 +/- 0.112 / 1.49%.")
-        print("  Not directly comparable: theirs is templated AF_Unmasked, this is "
-              "single-sequence.\n  Use it to compare OUR arms to each other.")
+              f"mean {np.mean(sc):.3f} +/- {np.std(sc):.3f}")
+        # Deliberately NOT reporting a "fraction >= 0.5" rate against
+        # Origin-1's 28.37% / 1.49%.  Templating a design on its own backbone
+        # floors the score far above zero: measured here, an UNTRAINED
+        # checkpoint's design scored 0.509 on a held-out target -- clearing
+        # their bar while being a bad design.  The threshold does not survive
+        # the change of scoring protocol, so quoting a pass rate against
+        # theirs would be wrong, and wrong in our favour.
+        ab = [r["iptm_ab"] for r in rows if r["iptm_ab"] == r["iptm_ab"]]
+        if ab:
+            print(f"Antibody-aligned ipTM: mean {np.mean(ab):.3f} +/- {np.std(ab):.3f}"
+                  f"  (min {np.min(ab):.3f}, max {np.max(ab):.3f})")
+        print("  Compare arms scored identically; do not read these absolutes.\n"
+              "  The antibody-aligned ipTM discriminates best: on one held-out\n"
+              "  target it read 0.311 untrained, 0.417 trained, 0.729 native,\n"
+              "  while global ipTM moved only 0.706 -> 0.762 -> 0.865.")
     print(f"\n{out_csv}")
     return 0
 
