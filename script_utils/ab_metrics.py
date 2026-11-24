@@ -626,3 +626,68 @@ def mean_pairwise_rmsd_self_aligned(coords):
             tot += kabsch(a[:m], b[:m])
             n += 1
     return tot / n if n else float("nan")
+
+
+def origin1_table(per_method, out=print):
+    """Origin-1 Supplementary Table 1, same columns and same aggregation.
+
+    `per_method` maps a method label -> {example_id: [per-sample metric dicts]}.
+
+    Their recipe (their §7.4.1): "Metrics are computed for each structure or
+    sequence generation, aggregated per-target using min, max, or median, then
+    averaged across targets.  DockQ Success reports the fraction of targets
+    with aggregated DockQ > 0.23."  So the "min" column is the BEST sample per
+    target for error-like metrics and the best per target for score-like ones;
+    a pooled statistic over all samples is a different number and the easy one
+    to print by mistake.
+
+    Their published values, for reference when reading ours:
+
+        method        HCDR3 RMSD      DockQ          DockQ succ    HCDR3 AAR
+                      min    median   min    median  min    med    min    med
+        RFantibody    6.432  13.632   0.367  0.128   77.3%  6.8%   0.371  0.117
+        AbsciGen      3.256   8.166   0.509  0.235   95.5%  47.7%  0.647  0.401
+
+    Theirs is best-of-~100-structures per target on 44 complexes, with the
+    framework STRUCTURE supplied; ours is whatever was sampled, framework
+    sequence only.  The columns line up, the experiments do not -- so print
+    both and say which is which rather than implying a head-to-head.
+    """
+    hdr = (f"{'method':<22}{'HCDR3 RMSD (A)':>20}{'DockQ':>18}"
+           f"{'DockQ success':>20}{'HCDR3 AAR':>18}")
+    sub = (f"{'':<22}{'min':>10}{'median':>10}{'min':>9}{'median':>9}"
+           f"{'min':>10}{'median':>10}{'min':>9}{'median':>9}")
+    out(hdr)
+    out(sub)
+    out("-" * len(sub))
+    for label, per_target in per_method.items():
+        if not per_target:
+            continue
+        # error-like: best = smallest; score-like: best = largest
+        best_err = aggregate_targets(per_target, ["h3_rmsd_ag"], "min")
+        med_err = aggregate_targets(per_target, ["h3_rmsd_ag"], "median")
+        best_dq = aggregate_targets(per_target, ["dockq"], "max")
+        med_dq = aggregate_targets(per_target, ["dockq"], "median")
+        best_aar = aggregate_targets(per_target, ["aar_h3"], "max")
+        med_aar = aggregate_targets(per_target, ["aar_h3"], "median")
+        s_best, _, _ = success_fraction(per_target, "dockq", 0.23, how="max")
+        s_med, _, _ = success_fraction(per_target, "dockq", 0.23, how="median")
+
+        def f(v, w, p=3):
+            return f"{v:>{w}.{p}f}" if v == v else f"{'n/a':>{w}}"
+
+        out(f"{label:<22}"
+            + f(best_err["h3_rmsd_ag"], 10) + f(med_err["h3_rmsd_ag"], 10)
+            + f(best_dq["dockq"], 9) + f(med_dq["dockq"], 9)
+            + (f"{s_best:>9.1f}%" if s_best == s_best else f"{'n/a':>10}")
+            + (f"{s_med:>9.1f}%" if s_med == s_med else f"{'n/a':>10}")
+            # AAR as a FRACTION, as they report it, not a percentage
+            + f(best_aar["aar_h3"] / 100.0, 9) + f(med_aar["aar_h3"] / 100.0, 9))
+    out("")
+    out("Origin-1 Supp Table 1, same columns (44 complexes, best of ~100 "
+        "structures/target,")
+    out("framework STRUCTURE supplied):")
+    out(f"{'  RFantibody':<22}{6.432:>10.3f}{13.632:>10.3f}{0.367:>9.3f}"
+        f"{0.128:>9.3f}{77.3:>9.1f}%{6.8:>9.1f}%{0.371:>9.3f}{0.117:>9.3f}")
+    out(f"{'  AbsciGen':<22}{3.256:>10.3f}{8.166:>10.3f}{0.509:>9.3f}"
+        f"{0.235:>9.3f}{95.5:>9.1f}%{47.7:>9.1f}%{0.647:>9.3f}{0.401:>9.3f}")

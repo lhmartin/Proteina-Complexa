@@ -54,6 +54,7 @@ from script_utils.ab_metrics import (  # noqa: E402
     loops_from_cond,
     median_of,
     origin1_metrics,
+    origin1_table,
     score,
     success_fraction,
 )
@@ -128,6 +129,21 @@ def main():
         # Conditioning must be present for every evaluated sample; dropout
         # here would score the unconditional task instead.
         cfg.nn.framework_dropout_prob = 0.0
+        # Force the epitope conditioning ON for every evaluated sample.
+        # ContactTransform's training dropouts (contact_dropout_prob 0.5,
+        # hotspot_dropout_prob 0.25) were still live here, so roughly HALF the
+        # held-out samples were generated with no epitope at all and nothing
+        # recorded which -- making the pose numbers a mixture of conditioned
+        # and unconditioned generation.  Origin-1's comparable supervised
+        # benchmark always supplies native epitope indices, so leaving dropout
+        # on also made our numbers incomparable to theirs.
+        # EV_HOTSPOT=0 restores the unconditioned behaviour as an ablation.
+        if os.environ.get("EV_HOTSPOT", "1") not in ("0", "false", "False"):
+            for t in cfg.dataset.datamodule.atom37_transforms:
+                if "ContactTransform" in str(t.get("_target_", "")):
+                    t["contact_prob"] = 1.0
+                    t["contact_dropout_prob"] = 0.0
+                    t["hotspot_dropout_prob"] = 0.0
         # A snapshot carries its own sidecar; point the transform at it rather
         # than at the live corpus, which may no longer exist.
         sc = next((c for c in (
@@ -226,7 +242,7 @@ def main():
                 print(line(f"{i} {tag} s{seed}", m, keys=ORIGIN1_KEYS))
             return rows
 
-        ref, gen_rows, skipped = {}, {}, []
+        ref, gen_rows, skipped, hotspots = {}, {}, [], {}
         for i in ids:
             with open_dict(cfg):
                 cfg.dataset.datamodule.metadata_file = cond_parquets[i]
@@ -247,6 +263,11 @@ def main():
             # The real complex first: it defines the epitope every generated
             # sample is then scored against.
             loops = loops_from_cond(cond, g["n"])
+            n_hs = int(g["hs"].sum()) if g.get("hs") is not None else 0
+            hotspots[i] = n_hs
+            if not n_hs:
+                print(f"  {i}: WARNING no hotspots supplied; this sample is "
+                      "UNCONDITIONED on the epitope")
             real_c37 = cond["coords_nm"][0][:g["n"]].cpu().numpy() * 10.0
             ref[i] = score(real_c37, g["seq_true"], g, os.path.join(out, i),
                            "real", is_real=True)
@@ -312,6 +333,12 @@ def main():
         # 77.3%; HCDR3 AAR min 0.647/0.371 and median 0.401/0.117.  Their
         # "min"/"max" is the best sample per target, so the comparable
         # direction differs per metric and is labelled below.
+        origin1_table({f"ours ({'trained' if trained else 'untrained'}"
+                       + (f", {TAG}" if TAG else "") + ")": gen_rows}, out=print)
+        nhs = [v for v in hotspots.values()]
+        if nhs:
+            print(f"\nepitope conditioning: {sum(1 for v in nhs if v)}/{len(nhs)} "
+                  f"examples received hotspots (median {int(np.median(nhs))} residues)")
         o_best = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="min")
         o_bestmax = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="max")
         o_med = aggregate_targets(gen_rows, ORIGIN1_KEYS, how="median")
