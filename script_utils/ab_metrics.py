@@ -430,7 +430,8 @@ def conserved_fw_rmsd(gen_ca, ref_ca, fw_mask):
     return float(np.sqrt(((gen_ca[fw] - ref_ca[fw]) ** 2).sum(1).mean()))
 
 
-def dockq(model_complex_pdb, native_complex_pdb, mapping="HL:HL"):
+def dockq(model_complex_pdb, native_complex_pdb, mapping="HLA:HLA",
+          antigen_chain="A"):
     """DockQ for one generated complex against the native, or nan on failure.
 
     Returns {"DockQ", "iRMSD", "LRMSD", "fnat"}.  Origin-1 calls DockQ >= 0.23
@@ -465,12 +466,20 @@ def dockq(model_complex_pdb, native_complex_pdb, mapping="HL:HL"):
         with open(jp) as fh:
             res = json.load(fh)
         best = res.get("best_result") or {}
-        # One interface per chain pair; the antibody-antigen interface is what
-        # matters, so take the best-scoring pair rather than the global mean.
-        vals = [v for v in best.values() if isinstance(v, dict) and "DockQ" in v]
-        if not vals:
-            return {**nan, "DockQ": float(res.get("DockQ", float("nan")))}
-        top = max(vals, key=lambda v: v.get("DockQ", -1))
+        # Keep ONLY interfaces that involve the antigen.  A paired Fv plus an
+        # antigen gives three pairs -- H-L, H-A, L-A -- and H-L is the VH-VL
+        # packing INSIDE the binder, which is near-native in every sample
+        # because the Fv folds well.  Taking the best pair therefore reported
+        # VH-VL packing as if it were docking: on a held-out example it read
+        # DockQ 0.705 while the real antibody-antigen interfaces scored 0.036
+        # and 0.037 with fnat 0.000.  The earlier default mapping "HL:HL" was
+        # worse still -- it excluded the antigen from the comparison entirely.
+        pairs = {k: v for k, v in best.items()
+                 if isinstance(v, dict) and "DockQ" in v
+                 and antigen_chain in str(k)}
+        if not pairs:
+            return nan
+        top = max(pairs.values(), key=lambda v: v.get("DockQ", -1))
         return {"DockQ": float(top.get("DockQ", float("nan"))),
                 "iRMSD": float(top.get("iRMSD", float("nan"))),
                 "LRMSD": float(top.get("LRMSD", float("nan"))),
