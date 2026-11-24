@@ -8,6 +8,14 @@ contacts; the resolved fraction needs the deposited entity length, which stage 3
 does not fetch, so it is not used as a tie-break and the ranking falls back to
 `example_id` for determinism.
 
+The stage also applies the curation floors that need the written structure
+rather than the SAbDab metadata: AbData's buried-surface-area minimum (500
+A^2, measured with biotite's Shrake-Rupley SASA), a minimum epitope, and a
+zero tolerance for residues outside the standard 20, which the model has no
+slot for.  They live here because this is where every structure is already
+being read, and because an example dropped after the splits are drawn has
+already displaced a usable one from its cluster-pair.
+
 Two outputs, both of which matter:
 
 1.  **Deduplication.**  SAbDab is dominated by a handful of antigens -- lysozyme,
@@ -43,10 +51,12 @@ antigen that is redundant.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import gemmi
@@ -55,6 +65,7 @@ import pandas as pd
 from loguru import logger
 from scipy.spatial import cKDTree
 
+from script_utils.abdata.s5_annotate import CANONICAL_AA3
 from script_utils.abdata.config import (
     BuildConfig,
     add_common_args,
@@ -63,6 +74,47 @@ from script_utils.abdata.config import (
 )
 
 FV_CHAINS = ("H", "L")
+
+# The model's residue alphabet, from stage 5, which already owns it for the
+# same reason: the loader one-hots 20 classes and encodes anything else as
+# UNK = 21, which asserts on device.  Imported rather than restated so the two
+# stages cannot disagree about which examples are encodable.
+STANDARD_AA = CANONICAL_AA3
+
+
+# --------------------------------------------------------------------------- #
+# buried surface area
+# --------------------------------------------------------------------------- #
+def buried_surface_area(path: Path) -> float:
+    """Area buried on one side of the Fv/antigen interface, in A^2.
+
+    (SASA(Fv) + SASA(antigen) - SASA(complex)) / 2, Shrake-Rupley over heavy
+    atoms, which is the convention AbData's 500 A^2 floor is quoted in.
+    biotite rather than freesasa: freesasa imports fine but its structure
+    reader is PDB-oriented and mis-parses the mmCIF stage 6 writes, shifting
+    the atom-name column and then assigning radius 0 to atoms whose element it
+    cannot guess.
+
+    Returns 0.0 when either side has no amino acids, which the contact filter
+    catches separately with a clearer reason.
+    """
+    import biotite.structure as struc
+    from biotite.structure.io.pdbx import CIFFile, get_structure
+
+    atoms = get_structure(CIFFile.read(str(path)), model=1)
+    atoms = atoms[struc.filter_amino_acids(atoms)]
+    is_fv = np.isin(atoms.chain_id, list(FV_CHAINS))
+    fv, antigen = atoms[is_fv], atoms[~is_fv]
+    if fv.array_length() == 0 or antigen.array_length() == 0:
+        return 0.0
+
+    # vdw_radii="Single" is one radius per element, which is what freesasa's
+    # default classifier does too; "ProtOr" needs every atom to be a known
+    # protein atom type and raises on the ones our files keep.
+    def total(sub) -> float:
+        return float(np.nansum(struc.sasa(sub, vdw_radii="Single")))
+
+    return (total(fv) + total(antigen) - total(atoms)) / 2.0
 
 
 # --------------------------------------------------------------------------- #
@@ -85,6 +137,7 @@ def _sequences_and_contacts(path: Path, contact_distance: float) -> dict:
 
     fv_seq_parts: list[str] = []
     antigen_seqs: dict[str, str] = {}
+    nonstandard: Counter[str] = Counter()
     fv_xyz: list[tuple[float, float, float]] = []
     ag_xyz: list[tuple[float, float, float]] = []
     ag_res_of_atom: list[int] = []
@@ -98,6 +151,8 @@ def _sequences_and_contacts(path: Path, contact_distance: float) -> dict:
         else:
             antigen_seqs[chain.name] = seq
         for res in chain:
+            if res.name not in STANDARD_AA:
+                nonstandard[res.name] += 1
             if not is_fv:
                 ag_res_counter += 1
             for atom in res:
@@ -127,7 +182,22 @@ def _sequences_and_contacts(path: Path, contact_distance: float) -> dict:
         "antigen_seqs": antigen_seqs,
         "n_interface_contacts": n_contacts,
         "n_epitope_residues": len(epitope),
+        "n_nonstandard_residues": int(sum(nonstandard.values())),
+        "nonstandard_residues": "|".join(
+            f"{name}:{n}" for name, n in sorted(nonstandard.items())),
     }
+
+
+def _measure(args: tuple[str, str, float]) -> tuple[str, dict]:
+    """Worker: everything that has to be read off one structure.
+
+    BSA is measured even when the filter is disabled, so the column is there to
+    pick a threshold from rather than only to enforce one.
+    """
+    example_id, path, contact_distance = args
+    info = _sequences_and_contacts(Path(path), contact_distance)
+    info["bsa_angstrom2"] = buried_surface_area(Path(path))
+    return example_id, info
 
 
 # --------------------------------------------------------------------------- #
@@ -247,6 +317,41 @@ def _group_by_shared_cluster(example_clusters: dict[str, list[str]]) -> dict[str
 # --------------------------------------------------------------------------- #
 # stage
 # --------------------------------------------------------------------------- #
+def _deposited_antigen_lengths(cfg: BuildConfig) -> dict[str, int]:
+    """pdb_id -> total deposited length of the antigen chains we wrote.
+
+    Deposited rather than resolved, because AbData's "antigens containing
+    fewer than 15 residues" is a statement about the antigen, not about how
+    much of it the experiment happened to resolve.  The chains are the ones
+    stage 3 kept (`antigen_chains_resolved`, in original auth ids), and the
+    lengths are RCSB's own `chain_length`, so nothing is re-derived from
+    coordinates.
+    """
+    if not cfg.resolved_csv.exists() or not cfg.rcsb_csv.exists():
+        raise FileNotFoundError(
+            f"antigen_length_basis='deposited' needs {cfg.resolved_csv} and "
+            f"{cfg.rcsb_csv}; run stages 2 and 3 first")
+    meta = pd.read_csv(cfg.rcsb_csv, dtype=str, keep_default_na=False)
+    lengths: dict[str, dict] = {}
+    for row in meta.itertuples(index=False):
+        try:
+            lengths[str(row.pdb_id).lower()] = json.loads(row.chain_length or "{}")
+        except json.JSONDecodeError:
+            lengths[str(row.pdb_id).lower()] = {}
+
+    resolved = pd.read_csv(cfg.resolved_csv, dtype=str, keep_default_na=False)
+    out: dict[str, int] = {}
+    for row in resolved.itertuples(index=False):
+        pdb_id = str(row.pdb_id).lower()
+        per_chain = lengths.get(pdb_id, {})
+        chains = [c for c in str(row.antigen_chains_resolved).split("|") if c]
+        total = sum(int(per_chain.get(c, 0)) for c in chains)
+        # One entry can appear as several instances; stage 5 keeps one, and
+        # they share the entry's antigen, so the largest is the right answer.
+        out[pdb_id] = max(out.get(pdb_id, 0), total)
+    return out
+
+
 def cluster(cfg: BuildConfig) -> pd.DataFrame:
     src = cfg.cache / "written.parquet"
     if not src.exists():
@@ -258,19 +363,115 @@ def cluster(cfg: BuildConfig) -> pd.DataFrame:
         "example_id").reset_index(drop=True)
     cfg.mkdirs()
 
+    # The corpus cut-off, applied before the measurement pass, so that
+    # neither clustering nor SASA ever spends time on a structure the
+    # published corpus did not contain.  Before clustering is what matters for
+    # correctness -- dedup must not pick a post-cut-off representative -- and
+    # before measuring is what makes it cheap (~0.6 s of SASA per discarded
+    # complex).
+    n_after_cutoff = 0
+    if cfg.max_corpus_date:
+        col = cfg.date_column
+        if col not in written.columns:
+            raise KeyError(
+                f"max_corpus_date needs a {col!r} column; stage 6 wrote "
+                f"{sorted(written.columns)}")
+        dates = pd.to_datetime(written[col], errors="coerce")
+        keep = dates.notna() & (dates <= pd.Timestamp(cfg.max_corpus_date))
+        n_after_cutoff = int((~keep).sum())
+        logger.info(
+            f"corpus cut-off {cfg.max_corpus_date} on {col}: dropping "
+            f"{n_after_cutoff} of {len(written)} written examples before "
+            "clustering")
+        written = written[keep].reset_index(drop=True)
+        if written.empty:
+            raise RuntimeError(
+                f"max_corpus_date={cfg.max_corpus_date} removed every example")
+
     # --- sequences and contacts ------------------------------------------- #
     fv_records: dict[str, str] = {}
     antigen_records: dict[str, str] = {}      # "<example_id>__<chain>" -> seq
     per_example: dict[str, dict] = {}
-    for n, row in enumerate(written.itertuples(index=False), 1):
-        info = _sequences_and_contacts(
-            Path(row.path), cfg.interface_contact_distance)
+    dropped: Counter[str] = Counter()
+
+    # Pooled because SASA dominates: ~0.6 s per complex against ~20 ms for the
+    # sequences and contacts.  Results are collected into a dict and the rows
+    # are then walked in `written` order, so completion order cannot affect
+    # which example represents a cluster-pair.
+    tasks = [(str(row.example_id), str(row.path), cfg.interface_contact_distance)
+             for row in written.itertuples(index=False)]
+    measured: dict[str, dict] = {}
+    n_proc = max(1, int(cfg.n_workers_cluster))
+    logger.info(f"measuring {len(tasks)} structures ({n_proc} processes)")
+    with ProcessPoolExecutor(max_workers=n_proc) as pool:
+        for n, (example_id, info) in enumerate(
+                pool.map(_measure, tasks, chunksize=8), 1):
+            measured[example_id] = info
+            if n % 500 == 0:
+                logger.info(f"  read {n}/{len(tasks)} structures")
+
+    deposited_antigen = (_deposited_antigen_lengths(cfg)
+                         if cfg.min_antigen_residues
+                         and cfg.antigen_length_basis == "deposited" else {})
+
+    for row in written.itertuples(index=False):
+        info = measured[str(row.example_id)]
+        # An Fv that does not touch its antigen is not a complex.  Dropped here
+        # rather than ranked down, because such an example would still be the
+        # representative of any cluster-pair it happens to be alone in.
+        if info["n_interface_contacts"] < cfg.min_interface_contacts:
+            dropped["no_interface_contact"] += 1
+            continue
+        if info["n_epitope_residues"] < cfg.min_epitope_residues:
+            dropped["epitope_too_small"] += 1
+            continue
+        if cfg.min_bsa_angstrom2 > 0 and info["bsa_angstrom2"] < cfg.min_bsa_angstrom2:
+            dropped["bsa_too_small"] += 1
+            continue
+        # "No Fvs bound to short antigens" -- read from the count stage 6
+        # recorded rather than re-derived, so the filter and the written
+        # example cannot disagree about how long the antigen is.
+        if cfg.min_antigen_residues:
+            n_ag = (deposited_antigen.get(str(row.pdb_id).lower(), 0)
+                    if cfg.antigen_length_basis == "deposited"
+                    else int(row.n_antigen_residues))
+            if n_ag < cfg.min_antigen_residues:
+                dropped["antigen_too_short"] += 1
+                continue
+        # One unrepresentable residue is a device-side assert, not a rare amino
+        # acid, so the whole example goes.  Dropped at build time rather than
+        # by check_examples after the splits are drawn, so the example never
+        # occupies a cluster-pair that a usable one could have held.
+        if info["n_nonstandard_residues"] > cfg.max_nonstandard_residues:
+            dropped["nonstandard_residues"] += 1
+            continue
         per_example[row.example_id] = info
         fv_records[row.example_id] = info["fv_sequence"].replace(":", "")
         for chain, seq in info["antigen_seqs"].items():
             antigen_records[f"{row.example_id}__{chain}"] = seq
-        if n % 50 == 0:
-            logger.info(f"  read {n}/{len(written)} structures")
+
+    if dropped:
+        logger.warning("dropped before clustering: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(dropped.items())))
+    # Every post-cut-off row, read back from `measured` rather than appended
+    # inside the loop, so a filter added above a `continue` cannot silently
+    # shorten the distribution this reports.
+    bsa_arr = np.asarray(
+        [measured[str(e)]["bsa_angstrom2"] for e in written["example_id"]],
+        dtype=float)
+    logger.info("BSA over all %d written: median=%.0f p5=%.0f p95=%.0f; "
+                "%d of %d pass >=%.0f A^2" % (
+                    len(bsa_arr), np.nanmedian(bsa_arr),
+                    np.nanpercentile(bsa_arr, 5), np.nanpercentile(bsa_arr, 95),
+                    int((bsa_arr >= cfg.min_bsa_angstrom2).sum()), len(bsa_arr),
+                    cfg.min_bsa_angstrom2))
+    written = written[written["example_id"].isin(per_example)].reset_index(drop=True)
+    if written.empty:
+        raise RuntimeError(
+            "every example was dropped for want of an Fv/antigen interface; "
+            f"min_interface_contacts={cfg.min_interface_contacts} and "
+            f"min_epitope_residues={cfg.min_epitope_residues} at "
+            f"interface_contact_distance={cfg.interface_contact_distance} A")
     logger.info(f"{len(fv_records)} Fvs, {len(antigen_records)} antigen chains")
 
     if not cfg.cluster_antigens:
@@ -313,6 +514,9 @@ def cluster(cfg: BuildConfig) -> pd.DataFrame:
             "fv_sequence": info["fv_sequence"],
             "n_interface_contacts": info["n_interface_contacts"],
             "n_epitope_residues": info["n_epitope_residues"],
+            "bsa_angstrom2": info["bsa_angstrom2"],
+            "n_nonstandard_residues": info["n_nonstandard_residues"],
+            "nonstandard_residues": info["nonstandard_residues"],
         })
     out = written.merge(pd.DataFrame(rows), on="example_id", how="left")
     if out["antigen_group"].isna().any():
@@ -362,6 +566,23 @@ def cluster(cfg: BuildConfig) -> pd.DataFrame:
 
     record_stage(cfg, "s7_cluster", {
         "n_examples": len(out),
+        "dropped_before_clustering": dict(dropped),
+        "max_corpus_date": cfg.max_corpus_date or None,
+        "temporal_date_field": cfg.temporal_date_field,
+        "n_dropped_after_corpus_cutoff": n_after_cutoff,
+        "min_interface_contacts": cfg.min_interface_contacts,
+        "min_epitope_residues": cfg.min_epitope_residues,
+        "min_antigen_residues": cfg.min_antigen_residues,
+        "antigen_length_basis": cfg.antigen_length_basis,
+        "min_bsa_angstrom2": cfg.min_bsa_angstrom2,
+        "max_nonstandard_residues": cfg.max_nonstandard_residues,
+        "bsa_angstrom2": {
+            "median_all_written": float(np.nanmedian(bsa_arr)),
+            "p5_all_written": float(np.nanpercentile(bsa_arr, 5)),
+            "p95_all_written": float(np.nanpercentile(bsa_arr, 95)),
+            "n_pass_all_written": int((bsa_arr >= cfg.min_bsa_angstrom2).sum()),
+            "median_kept": float(out["bsa_angstrom2"].median()),
+        },
         "antigen_cluster_identity": cfg.antigen_cluster_identity,
         "fv_cluster_identity": cfg.fv_cluster_identity,
         "cluster_coverage": [cfg.antigen_cluster_coverage,

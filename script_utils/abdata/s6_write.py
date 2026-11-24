@@ -137,6 +137,18 @@ def write_one(cfg: BuildConfig, inst: pd.Series, side: pd.DataFrame
     if not any(r["chain_id"] == "H" for r in sidecar_rows):
         return None, "no_heavy_chain_written"
 
+    # --- the framework has to actually be there ------------------------------
+    # Checked per domain rather than per example, because an example's total
+    # hides a truncated light chain behind an intact heavy one.
+    for role in ("H", "L"):
+        domain = [r for r in sidecar_rows if r["chain_id"] == role]
+        if not domain:
+            continue
+        if min(r["imgt"] for r in domain) > cfg.max_domain_start_imgt:
+            return None, f"domain_{role}_truncated_n_terminus"
+        if sum(r["is_framework"] for r in domain) < cfg.min_framework_residues_per_domain:
+            return None, f"domain_{role}_framework_too_short"
+
     # --- the antigen chains, whole ------------------------------------------
     antigen = [c for c in str(inst["antigen_chains"]).split("|") if c]
     letters = iter(ANTIGEN_CHAIN_LETTERS)
@@ -314,15 +326,20 @@ def write(cfg: BuildConfig) -> pd.DataFrame:
     logger.info(f"writing {len(todo)} complexes to {cfg.structures} "
                 f"({n_resumed} already done, {n_proc} processes)")
 
+    # Workers are retired by building a fresh pool per chunk rather than with
+    # ProcessPoolExecutor's max_tasks_per_child.  That option deadlocks when
+    # every worker reaches its limit at the same moment, which is exactly what
+    # a uniform workload does: the full corpus stalled at 2,400 of 7,241, which
+    # is 12 workers times 200 tasks, and sat there with one live worker until it
+    # was killed.  Rebuilding the pool costs nothing here -- 2,400 entries take
+    # about 13 seconds -- and bounds how long any process lives just as well.
     done = 0
-    pending = list(todo)
-    while pending:
+    for start in range(0, len(todo), cfg.write_chunk_size):
+        chunk = todo[start:start + cfg.write_chunk_size]
         crashed: list[tuple[BuildConfig, pd.Series, pd.DataFrame]] = []
         try:
-            with ProcessPoolExecutor(
-                    max_workers=n_proc,
-                    max_tasks_per_child=cfg.write_tasks_per_child) as pool:
-                futures = {pool.submit(_worker, item): item for item in pending}
+            with ProcessPoolExecutor(max_workers=n_proc) as pool:
+                futures = {pool.submit(_worker, item): item for item in chunk}
                 for fut in as_completed(futures):
                     item = futures[fut]
                     try:
@@ -336,22 +353,21 @@ def write(cfg: BuildConfig) -> pd.DataFrame:
                         if key == "exception":
                             logger.warning(f"{example_id}: {reason}")
                     done += 1
-                    if done % 200 == 0:
+                    if done % 500 == 0:
                         logger.info(f"  {done}/{len(todo)}")
         except BrokenProcessPool:
             # The pool died with futures still unresolved; anything without a
             # shard on disk has not been done and is retried.
-            crashed = [item for item in pending
+            crashed = [item for item in chunk
                        if not _shard_paths(cfg, str(item[1]["example_id"]))[0].exists()]
 
         if not crashed:
-            break
+            continue
         # A worker died on one of these.  Retry them one at a time, one process
         # each, so the single offending entry is identified rather than taking
-        # its batch down with it.
+        # its chunk down with it.
         logger.warning(f"{len(crashed)} entries were in flight when a worker "
                        "died; retrying them individually")
-        still_bad = []
         for item in crashed:
             example_id = str(item[1]["example_id"])
             try:
@@ -366,7 +382,6 @@ def write(cfg: BuildConfig) -> pd.DataFrame:
                 key = reason.split(":")[0]
                 failures[key] = failures.get(key, 0) + 1
             done += 1
-        pending = still_bad
 
     rows, sidecars = _collect_shards(cfg, all_ids)
     written = (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame())
@@ -377,7 +392,7 @@ def write(cfg: BuildConfig) -> pd.DataFrame:
         logger.warning("failures: " + ", ".join(
             f"{k}={v}" for k, v in sorted(failures.items(), key=lambda kv: -kv[1])))
 
-    sidecar_path = cfg.sidecars / "framework_sidecar.parquet"
+    sidecar_path = cfg.sidecar_parquet
     sidecar.to_parquet(sidecar_path, index=False)
     written.to_parquet(cfg.cache / "written.parquet", index=False)
     logger.info(f"wrote {len(written)} structures and {len(sidecar)} sidecar rows")

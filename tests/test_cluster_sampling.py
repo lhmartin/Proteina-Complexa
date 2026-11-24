@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 
 from proteinfoundation.datasets.cluster_sampling import MetadataClusterSampler
+from script_utils.abdata.config import BuildConfig
 
 PARQUET_DIR = Path(os.environ.get("DATA_PATH", "data")) / "abdata" / "parquet"
 CLUSTERS = Path(os.environ.get("DATA_PATH", "data")) / "abdata" / "cache" / "clusters.parquet"
@@ -186,3 +187,97 @@ def test_interface_contacts_were_found_for_every_example():
     bad = clusters[clusters["n_interface_contacts"] == 0]
     assert bad.empty, f"{len(bad)} examples have no Fv/antigen contact:\n{bad['example_id'].tolist()[:10]}"
     assert (clusters["n_epitope_residues"] >= 1).all()
+
+
+# --------------------------------------------------------------------------- #
+# the curation floors added after the first full-corpus build
+# --------------------------------------------------------------------------- #
+@requires_dataset
+def test_every_domain_carries_a_usable_framework():
+    """Framework conditioning needs a framework, so truncated domains are out.
+
+    The first full build kept 49 examples whose framework was 41-67 tokens
+    against a normal 80-88, all N-terminally truncated (median first IMGT
+    position 16, against 1).  The sidecar is checked rather than the summary
+    counts, because an example's total hides a truncated light chain behind an
+    intact heavy one.
+    """
+    cfg = BuildConfig()
+    sidecar = pd.read_parquet(cfg.sidecar_parquet)
+    per_domain = sidecar.groupby(["example_id", "chain_id"]).agg(
+        start=("imgt", "min"), framework=("is_framework", "sum"))
+
+    late = per_domain[per_domain["start"] > cfg.max_domain_start_imgt]
+    assert late.empty, (
+        f"{len(late)} domains start after IMGT {cfg.max_domain_start_imgt}:\n"
+        f"{late.head(10)}")
+
+    short = per_domain[per_domain["framework"] < cfg.min_framework_residues_per_domain]
+    assert short.empty, (
+        f"{len(short)} domains carry under {cfg.min_framework_residues_per_domain} "
+        f"framework residues:\n{short.head(10)}")
+
+
+@requires_dataset
+def test_every_kept_example_buries_enough_interface():
+    """AbData's 500 A^2 floor, which a contact count alone does not enforce.
+
+    A crystal-packing contact can show heavy atoms within 5 A and still bury
+    almost nothing; 6 of the 191-example slice cleared the contact floor and
+    failed this one.
+    """
+    cfg = BuildConfig()
+    clusters = pd.read_parquet(CLUSTERS)
+    assert "bsa_angstrom2" in clusters.columns, (
+        "clusters.parquet has no bsa_angstrom2; re-run s7_cluster")
+    bad = clusters[clusters["bsa_angstrom2"] < cfg.min_bsa_angstrom2]
+    assert bad.empty, (
+        f"{len(bad)} examples bury under {cfg.min_bsa_angstrom2:.0f} A^2:\n"
+        f"{bad[['example_id', 'bsa_angstrom2']].head(10)}")
+
+
+@requires_dataset
+def test_no_kept_example_carries_an_unrepresentable_residue():
+    """One residue outside the standard 20 is a device-side assert.
+
+    The loader encodes anything it cannot map as UNK = 21 and the model
+    one-hots 20 classes, so this is fatal rather than rare -- and it is fatal
+    for a modified residue with a known parent (SEP, TPO, MSE) just as much as
+    for UNK.  Caught at build time so the example never occupies a cluster-pair
+    a usable one could have held.
+    """
+    cfg = BuildConfig()
+    clusters = pd.read_parquet(CLUSTERS)
+    assert "n_nonstandard_residues" in clusters.columns, (
+        "clusters.parquet has no n_nonstandard_residues; re-run s7_cluster")
+    bad = clusters[clusters["n_nonstandard_residues"] > cfg.max_nonstandard_residues]
+    assert bad.empty, (
+        f"{len(bad)} examples carry non-standard residues:\n"
+        f"{bad[['example_id', 'nonstandard_residues']].head(10)}")
+
+
+@requires_dataset
+def test_splits_are_large_enough_to_measure_anything():
+    """A val set over a handful of antigen groups measures those groups only.
+
+    n_val was sized for the 193-example slice and left 20 examples over 11
+    antigen groups once the corpus was built, which is 0.4% of it.
+    """
+    train = pd.read_parquet(PARQUET_DIR / "train.parquet")
+    val = pd.read_parquet(PARQUET_DIR / "val.parquet")
+    n = len(train) + len(val)
+
+    # A share, not a floor: the same config builds the 161-example slice and
+    # the 4,491-example corpus, and max_split_fraction caps val at 10% of
+    # whichever was built.  An absolute floor would fail on the slice for
+    # being correctly scaled.
+    share = len(val) / n
+    assert 0.01 <= share <= 0.25, (
+        f"val is {share:.1%} of {n} examples; n_val is not scaled to this build")
+
+    # The split draws whole antigen groups, so group coverage is the real
+    # measure of whether a validation number means anything: 20 examples over
+    # 11 groups scores generalisation to those 11 antigens and nothing else.
+    groups = val["antigen_group"].nunique()
+    assert groups >= min(10, len(val)), (
+        f"val spans {groups} antigen groups over {len(val)} examples")

@@ -35,7 +35,9 @@ antigen and the validation loss measures memorisation.
 from __future__ import annotations
 
 import argparse
+import functools
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -47,6 +49,89 @@ from script_utils.abdata.config import (
     config_from_args,
     record_stage,
 )
+
+
+@functools.lru_cache(maxsize=4)
+def _cdr_cysteine_examples(sidecar: Path) -> frozenset[str]:
+    """Examples with a cysteine in any CDR, from the build's own sidecar.
+
+    AbData excludes these from validation and test but not from training: a
+    free cysteine in a CDR is a developability liability, so a hold-out
+    without them measures the model on antibodies someone would actually make,
+    while the structures are still real data to learn from.
+
+    Read from the sidecar rather than from a sequence, because the sidecar is
+    what defines which residues this build calls a CDR -- deriving it any
+    other way could disagree with the mask the model is trained against.
+
+    Cached on the path and filtered in Arrow rather than in Python: the
+    sidecar is one row per residue (1.5 M for a 4.5 k-example build), and
+    `_eval_eligible` is evaluated on three or four different frames per run,
+    so the plain `to_pydict()` comprehension cost ~3 s and ~500 MB each time.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    if not sidecar.exists():
+        raise FileNotFoundError(
+            f"{sidecar} missing; exclude_cdr_cysteines_from_eval needs "
+            "stage 6's sidecar")
+    t = pq.read_table(sidecar, columns=["example_id", "aa1", "cdr_id"])
+    hit = pc.and_(pc.greater(t["cdr_id"], 0), pc.equal(t["aa1"], "C"))
+    return frozenset(t.filter(hit)["example_id"].unique().to_pylist())
+
+
+def _eval_eligible(df: pd.DataFrame, cfg: BuildConfig) -> pd.Series:
+    """Per-example mask: may this example appear in a held-out split?
+
+    AbData's resolution asymmetry.  With eval_max_resolution equal to
+    max_resolution this is all-True and costs nothing; below it, the examples
+    admitted by the relaxed corpus ceiling are train-only.  A missing or
+    unparseable resolution is treated as ineligible: `require_resolution`
+    normally makes that impossible, and if it is off, an unknown resolution is
+    exactly what a hold-out should not be built on.
+    """
+    res = pd.to_numeric(df["resolution"], errors="coerce")
+    ok = res.notna() & (res <= cfg.eval_max_resolution)
+    if cfg.exclude_cdr_cysteines_from_eval:
+        ok &= ~df["example_id"].isin(_cdr_cysteine_examples(cfg.sidecar_parquet))
+    return ok
+
+
+def _eval_eligible_groups(df: pd.DataFrame, cfg: BuildConfig) -> set[str]:
+    """Antigen groups every one of whose examples clears the eval ceiling.
+
+    Group-level rather than example-level because `_cluster_split` assigns
+    whole antigen groups and the no-group-spans-two-splits invariant is what
+    the homology exclusion rests on.  Dropping the coarse members of a drawn
+    group would move them to train and put a training antigen in the same
+    homology group as a validation one, which is the leak the whole stage
+    exists to prevent.
+    """
+    ok = _eval_eligible(df, cfg)
+    per_group = ok.groupby(df["antigen_group"]).all()
+    return set(per_group[per_group].index)
+
+
+def _cap_heldout_resolution(splits: dict[str, pd.DataFrame], cfg: BuildConfig
+                            ) -> dict[str, pd.DataFrame]:
+    """Drop over-ceiling examples from val and test, for the non-cluster modes.
+
+    Dropped rather than moved to train: in "temporal" mode membership is
+    defined by date, so moving a late example into train would leak across the
+    date boundary, and in "random" mode the example simply leaves the hold-out.
+    """
+    for name in ("val", "test"):
+        part = splits[name]
+        if not len(part):
+            continue
+        ok = _eval_eligible(part, cfg)
+        if not ok.all():
+            logger.info(
+                f"{name}: dropping {int((~ok).sum())} of {len(part)} examples "
+                f"coarser than {cfg.eval_max_resolution} A (eval ceiling)")
+            splits[name] = part[ok]
+    return splits
 
 
 def _random_split(df: pd.DataFrame, cfg: BuildConfig
@@ -72,23 +157,74 @@ def _random_split(df: pd.DataFrame, cfg: BuildConfig
 
 def _temporal_split(df: pd.DataFrame, cfg: BuildConfig
                     ) -> dict[str, pd.DataFrame]:
-    """Split on RCSB deposition date, not release date.
+    """Split on a PDB date, in three half-open windows.
 
-    Deposition is the leak-relevant date: a structure deposited before the
-    pretraining cut-off may have been released after it, and the pretrained
-    weights may still have seen a related entry.
+    Which date is `cfg.temporal_date_field`.  Deposition is the leak-relevant
+    one for a pretrained model -- a structure deposited before the pretraining
+    cut-off may have been released after it, and the weights may still have
+    seen a related entry -- so it stays this build's default.  Release is there
+    to reproduce a published split defined on release dates; Origin-1's AbData
+    is one ("complexes from PDB entries released before 2024-01-01 were
+    included in training"), and re-splitting the same corpus on deposition
+    would hold out different structures and void the comparison.
+
+    `temporal_test_to` bounds the test window above.  Without it every
+    structure newer than the published corpus lands in test, which is the
+    opposite of matching it.
     """
-    dep = pd.to_datetime(df["deposit_date"], errors="coerce")
-    undated = int(dep.isna().sum())
+    col = cfg.date_column
+    if col not in df.columns:
+        raise KeyError(
+            f"temporal_date_field={cfg.temporal_date_field!r} needs a "
+            f"{col!r} column")
+
+    dates = pd.to_datetime(df[col], errors="coerce")
+    undated = int(dates.isna().sum())
     if undated:
-        logger.warning(f"{undated} examples have no deposition date and go to train")
+        logger.warning(f"{undated} examples have no {col} and go to train")
     val_from = pd.Timestamp(cfg.temporal_val_from)
     test_from = pd.Timestamp(cfg.temporal_test_from)
-    return {
-        "train": df[dep.isna() | (dep < val_from)],
-        "val": df[(dep >= val_from) & (dep < test_from)],
-        "test": df[dep >= test_from],
+    test_to = pd.Timestamp(cfg.temporal_test_to) if cfg.temporal_test_to else None
+    if test_from < val_from:
+        raise ValueError(
+            f"temporal_test_from ({test_from.date()}) precedes "
+            f"temporal_val_from ({val_from.date()}): the windows would overlap")
+
+    in_test = dates >= test_from
+    if test_to is not None:
+        beyond = int((dates > test_to).sum())
+        if beyond:
+            logger.info(
+                f"{beyond} examples are dated after temporal_test_to "
+                f"({test_to.date()}) and are dropped from every split")
+        in_test &= dates <= test_to
+
+    splits = {
+        "train": df[dates.isna() | (dates < val_from)],
+        "val": df[(dates >= val_from) & (dates < test_from)],
+        "test": df[in_test],
     }
+    for name, part in splits.items():
+        logger.info(f"{name}: {len(part)} examples by {col}")
+    return splits
+
+
+def _split_budget(cfg: BuildConfig, want: int, n_examples: int, name: str) -> int:
+    """Cap a split's size at a fraction of what was built.
+
+    n_val is an absolute count sized for the corpus, and applying it unchanged
+    to a small build starves training: 250 against the 161-example slice left
+    6 training examples.  The cap keeps one config usable for both the proving
+    slice and the full corpus.
+    """
+    if want <= 0:
+        return 0
+    cap = int(round(cfg.max_split_fraction * n_examples))
+    if cap < want:
+        logger.info(f"{name}: {want} requested but capped at {cap} "
+                    f"({cfg.max_split_fraction:.0%} of {n_examples} examples)")
+        return max(1, cap)
+    return want
 
 
 def _cluster_split(df: pd.DataFrame, cfg: BuildConfig
@@ -111,13 +247,23 @@ def _cluster_split(df: pd.DataFrame, cfg: BuildConfig
     pinned_groups = set(
         df.loc[df["is_pinned"].astype(str).str.lower() == "true", "antigen_group"])
     sizes = df.groupby("antigen_group").size()
-    drawable = [g for g in sizes.index if g not in pinned_groups]
+    eligible = _eval_eligible_groups(df, cfg)
+    drawable = [g for g in sizes.index
+                if g not in pinned_groups and g in eligible]
+    n_blocked = len(sizes) - len(pinned_groups) - len(drawable)
+    if n_blocked > 0:
+        blocked = int(sizes[[g for g in sizes.index
+                             if g not in eligible]].sum())
+        logger.info(
+            f"{n_blocked} antigen groups ({blocked} examples) hold a structure "
+            f"coarser than {cfg.eval_max_resolution} A and stay in train")
 
     rng = np.random.default_rng(cfg.seed)
     order = [drawable[i] for i in rng.permutation(len(drawable))]
 
     assignment: dict[str, str] = {g: "train" for g in sizes.index}
-    budget = {"val": cfg.n_val, "test": cfg.n_test}
+    budget = {"val": _split_budget(cfg, cfg.n_val, len(df), "val"),
+              "test": _split_budget(cfg, cfg.n_test, len(df), "test")}
     for split in ("val", "test"):
         want = budget[split]
         if want <= 0:
@@ -202,6 +348,11 @@ def assemble(cfg: BuildConfig) -> dict[str, pd.DataFrame]:
         splits = _random_split(df, cfg)
     else:
         raise ValueError(f"unknown split_mode {cfg.split_mode!r}")
+    # One site rather than one per branch: "cluster" mode is already a no-op
+    # here (it admits only eligible groups in the first place), so a mode added
+    # later gets the cap for free instead of tripping the assertion below.
+    if cfg.split_mode != "cluster":
+        splits = _cap_heldout_resolution(splits, cfg)
 
     # AbData applies its homology filter in one direction: filters defined on
     # the training set are applied to val and test.  For a dated split that
@@ -248,6 +399,13 @@ def assemble(cfg: BuildConfig) -> dict[str, pd.DataFrame]:
                 "max": int(part["n_framework"].max()),
             } if len(part) else {},
         }
+        if len(part):
+            res = pd.to_numeric(part["resolution"], errors="coerce")
+            summary[name]["resolution"] = {
+                "min": float(res.min()), "median": float(res.median()),
+                "max": float(res.max()),
+                "n_over_eval_ceiling": int((res > cfg.eval_max_resolution).sum()),
+            }
         if clustered and len(part):
             summary[name]["n_antigen_groups"] = int(part["antigen_group"].nunique())
             summary[name]["n_fv_clusters"] = int(part["fv_cluster"].nunique())
@@ -265,6 +423,26 @@ def assemble(cfg: BuildConfig) -> dict[str, pd.DataFrame]:
             seen[pdb_id] = name
 
     logger.info(f"no entry leaks across splits ({len(seen)} entries)")
+
+    # The eval ceiling is the point of a relaxed training corpus, so it is
+    # asserted rather than assumed: a held-out example above it would mean a
+    # reported number came from a structure the build does not trust.
+    for name in ("val", "test"):
+        part = splits[name]
+        if not len(part):
+            continue
+        bad = part[~_eval_eligible(part, cfg).values]
+        if len(bad):
+            raise RuntimeError(
+                f"{name}: {len(bad)} examples are not eligible for a held-out "
+                f"split (resolution ceiling {cfg.eval_max_resolution} A"
+                + (", or a cysteine in a CDR"
+                   if cfg.exclude_cdr_cysteines_from_eval else "")
+                + f"); e.g. {bad['example_id'].iloc[0]}")
+    logger.info(
+        f"val/test are all <= {cfg.eval_max_resolution} A"
+        + (" and free of CDR cysteines"
+           if cfg.exclude_cdr_cysteines_from_eval else ""))
 
     # The homology assertion: no antigen group may span two splits.  This is
     # the invariant the whole clustering stage exists to establish, so it is
@@ -288,6 +466,10 @@ def assemble(cfg: BuildConfig) -> dict[str, pd.DataFrame]:
         "clustered": clustered,
         "dedup_by_cluster": bool(clustered and cfg.dedup_by_cluster),
         "n_examples_before_dedup": n_before,
+        "max_resolution": cfg.max_resolution,
+        "eval_max_resolution": cfg.eval_max_resolution,
+        "temporal_date_field": cfg.temporal_date_field,
+        "exclude_cdr_cysteines_from_eval": cfg.exclude_cdr_cysteines_from_eval,
         "splits": summary,
         "n_entries": len(seen),
     })

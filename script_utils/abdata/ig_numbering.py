@@ -26,6 +26,7 @@ signal the SAbDab cross-check relies on.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -49,18 +50,46 @@ IMGT_CONSERVED = {23: "C", 41: "W", 104: "C"}
 
 MAX_DOMAINS_PER_CHAIN = 4
 _MODEL = None
-_MODEL_MODE: str | None = None
+_MODEL_KEY: tuple[str, bool] | None = None
+
+
+def use_gpu() -> bool:
+    """Whether to run anarcii on the GPU.
+
+    anarcii is a torch model and this stage is the build's bottleneck: on this
+    machine accuracy mode costs 2,695 ms per chain on CPU and 29 ms on CUDA, so
+    numbering the corpus is 20 hours against 20 minutes.  The two devices were
+    checked against each other over 150 randomly drawn chains and produced
+    byte-identical numbering -- same domain count, boundaries, IMGT assignment,
+    CDR ids and framework mask -- so this is a speed choice and not an accuracy
+    one.  ANARCII_DEVICE=cpu forces the slow path back on.
+    """
+    want = os.environ.get("ANARCII_DEVICE", "").strip().lower()
+    if want in ("cpu", "0", "false"):
+        return False
+    try:
+        import torch
+    except ImportError:
+        return False
+    if want in ("cuda", "gpu", "1", "true"):
+        return True
+    return bool(torch.cuda.is_available())
 
 
 def _model(mode: str = "accuracy"):
     """Load the anarcii model once; it is a torch model and startup is not free."""
-    global _MODEL, _MODEL_MODE
-    if _MODEL is None or _MODEL_MODE != mode:
+    global _MODEL, _MODEL_KEY
+    gpu = use_gpu()
+    if _MODEL is None or _MODEL_KEY != (mode, gpu):
         from anarcii import Anarcii
 
-        _MODEL = Anarcii(seq_type="antibody", mode=mode, batch_size=64,
-                         cpu=True, verbose=False)
-        _MODEL_MODE = mode
+        # A larger batch only pays off on the GPU; on CPU it just raises peak
+        # memory for no throughput.
+        _MODEL = Anarcii(seq_type="antibody", mode=mode,
+                         batch_size=256 if gpu else 64,
+                         cpu=not gpu, verbose=False)
+        _MODEL_KEY = (mode, gpu)
+        logger.info(f"anarcii mode={mode} on {'cuda' if gpu else 'cpu'}")
     return _MODEL
 
 

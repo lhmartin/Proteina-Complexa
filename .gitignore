@@ -111,3 +111,8 @@ script_utils/framework_cond/out/
 script_utils/ae_recon/out_ame_ae/
 script_utils/ae_recon/pdbs/
 __pycache__/
+
+# Dataset build outputs: regenerable, and large (runs/ is ~2.7 GB of frozen
+# split snapshots, out/ is ~20 MB of rendered figures from make_figures.py).
+runs/
+script_utils/abdata/out/
