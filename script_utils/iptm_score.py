@@ -253,9 +253,14 @@ def main():
     # rescoring needs; use_multimer=True selects the AFM v2.3 config.
     # use_bfloat16 must be passed HERE -- set_args() silently refuses it after
     # construction, printing "ERROR: the following args were not set".
+    # model_names is load-bearing: without it colabdesign defaults to all
+    # five multimer_v3 param sets (af/model.py:112) and loads every one into
+    # host memory, while predict() below is only ever handed MODELS.  Four of
+    # the five were dead weight -- ~1.5 GB of RAM and most of the fixed
+    # start-up cost, for params no forward pass ever reads.
     af = mk_af_model(protocol="fixbb", use_multimer=True, debug=True,
                      use_templates=True, use_bfloat16=False,
-                     data_dir=AF2_DIR)
+                     model_names=MODELS, data_dir=AF2_DIR)
 
     out_csv = OUT or os.path.join(PDB_DIR or ".", "iptm_scores.csv")
     rows = []
