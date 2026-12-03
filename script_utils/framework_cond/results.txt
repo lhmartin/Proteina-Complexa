@@ -1,0 +1,426 @@
+Framework-sequence conditioning via optional_res_type_seq_feat
+==============================================================
+
+Run from the repository root (checkpoint paths are "./ckpts/..."):
+
+    .venv/bin/python script_utils/framework_cond/framework_cond_probe.py
+    .venv/bin/python script_utils/framework_cond/framework_cond_dump.py
+    .venv/bin/python script_utils/framework_cond/framework_cond_generate.py
+
+Measured 2026-11-19 on a single 16 GB RTX 5000 Ada laptop GPU under WSL2,
+checkpoint ckpts/complexa.ckpt + ckpts/complexa_ae.ckpt, both frozen.
+NOTHING WAS TRAINED.  No new parameters were added.
+
+Question
+--------
+`optional_res_type_seq_feat` supplies known residue identity per position,
+gated by the batch-level flag `use_residue_type_feature` and masked per
+residue by `mask_dict["residue_type"]`.  It was trained all-or-nothing (the
+folding / inverse-folding auxiliary task, training_handlers.py:227-234) and
+never with a partial mask.  Does "framework known, CDRs free" get read?
+
+Setup: 1n8z (trastuzumab) chain B = VH, 120 residues, as the designed chain.
+Chain C = HER2, 200 residues, through the existing protein-target conditioner.
+Framework / CDR split on approximate Kabat ranges 26-35, 50-65, 95-102
+(86 framework, 34 CDR positions).  Frame is TARGET-centred, matching
+center_mode: "target" in ted_dimers.yaml:46 / plinder.yaml:55.
+
+Conditions:
+  A  framework residues supplied, CDR positions masked out
+  B  nothing supplied (use_residue_type_feature = False)
+  C  a scrambled framework supplied
+  D  full sequence supplied (the trained all-or-nothing case)
+
+
+1. Single forward pass, t = 0.5 (framework_cond_probe / _dump)
+--------------------------------------------------------------
+x_t is interpolated from the TRUE structure, so the model sees half the real
+geometry.  One prediction of x_1, not an integrated trajectory.  This measures
+whether the channel is read; it is NOT generation.
+
+  condition                    CA RMSD   fw seq    CDR seq
+  B  nothing                     5.82 A    90.7%      82.4%
+  A  framework supplied          6.12 A   100.0%      85.3%
+  C  scrambled framework         5.65 A     10.5%      79.4%
+  D  full sequence               6.17 A    100.0%     100.0%
+
+The partial mask is honoured.  C is the decisive control: at 10.5% the model
+transcribes a WRONG framework over its own structural inference, so the channel
+is not merely read but authoritative.  B already reaches 90.7% unaided because
+half the true geometry implies most of the sequence, which is why C matters more
+than the A-vs-B margin.  CDR positions are essentially unchanged between A and
+B, i.e. the conditioning does not leak outside the mask.
+
+Getting the frame right mattered: CA RMSD ran 38 A (uncentred) -> 23 A
+(designed-chain-centred) -> 5.8 A (target-centred).  ~6 A is unremarkable for a
+single denoising step from t = 0.5.
+
+
+2. Generation from pure noise, 400 steps (framework_cond_generate)
+------------------------------------------------------------------
+ProductSpaceFlowMatcher.full_simulation, t = 0 -> 1, x_1 never touched.  The only
+antibody information supplied is framework residue IDENTITY at the designed
+positions.  No coordinates: the pose is NOT given, so this is the fully unplaced
+case.  Secondary structure by biotite P-SEA.
+
+  condition          helix   sheet   supplied-fw match    Rg    LR contacts/res
+  B  nothing          0.0%   36.7%            4.7%     13.59 A       2.25
+  A  framework        0.0%   40.8%          100.0%     13.78 A       2.08
+  true 1n8z VH        0.0%   39.2%              -      13.41 A       2.17
+
+  globular reference for N=120: Rg ~ 2.2 * N^0.38 = 13.6 A
+  long-range contacts counted as CA-CA < 8 A with |i-j| >= 12
+  CA-CA median 3.79 A (B) / 3.80 A (A); zero chain breaks > 4.5 A in either
+
+Finding 1: framework sequence conditioning works end to end, untrained, with
+zero new parameters.  A reproduces the supplied framework at 100% from pure
+noise; B sits at 4.7%, which is chance.
+
+Finding 2, SUPERSEDED by section 3 below: both samples came out compact and
+beta-rich with 0% helix, which sat awkwardly against the measured 70.6% median
+helix over 100 TrkA designs.  At n = 1 this was flagged as possibly a tail draw,
+and the paired run in section 3 confirms that reading -- unconditioned
+generation there gives 51.1% helix, consistent with the TrkA measurement.  Treat
+the 0% helix in this single-chain run as a tail sample, not as evidence against
+the fold-prior premise.
+
+
+3. Paired VH + VL against antigen, generation (framework_cond_fv)
+------------------------------------------------------------------
+Two designed chains, 1n8z VH (120) + VL (107) = 227 residues, against the 100
+HER2 residues nearest the Fv, of which 23 are within 10 A and flagged as
+target_hotspot_mask.  `chains` is 0 for VH and 1 for VL; residue_pdb_idx
+restarts for VL with a +500 offset, since seq_sep_dim=127 saturates at +/-63 and
+without the offset the first VL residue reads as adjacent to the last VH
+residue.  The multi-chain blockers in the plan (gen_dataset.py:592,
+CroppingTransform2) live in the data pipeline and the PDB writer, not the
+network, so building the batch by hand avoids both.
+
+FIRST ATTEMPT WAS INVALID for placement.  It took the 100 antigen residues
+NEAREST the Fv, which shredded HER2 into 13 discontiguous fragments spanning
+258-607 with median length 3 and several single residues, and fed that as target
+conditioning.  Numbers below are the corrected run: contiguous HER2 domain IV,
+residues 480-607, 118 residues with one natural disordered gap at 581-590.
+Output chains are H = VH, L = VL, C = antigen (the input file inverts this: 1n8z
+chain A is the LIGHT chain).  The antigen is bit-identical between output files
+(max CA deviation 0.0000 A) because it is supplied, not predicted.
+
+  condition      helix  sheet  fw-match    Rg     VH-VL  ->AG (hotspot)  breaks
+  real 1n8z Fv    0.0%  39.2%       -    17.27 A     37    22 (22)          0
+  B  nothing     80.6%   0.0%     7.2%   16.48 A     69    19 ( 0)          0
+  A  framework    0.0%  34.8%   100.0%   15.89 A    572    24 ( 0)          7
+
+  CA RMSD to the real Fv:
+  condition      in-frame (placement)  superposed (whole Fv)  VH only  VL only
+  B  nothing            74.69 A              18.39 A         18.54 A  16.39 A
+  A  framework          74.08 A              17.93 A          3.70 A   6.82 A
+
+  VH-VL = inter-chain CA-CA pairs < 8 A.  ->AG = designed-to-antigen CA-CA < 8 A.
+  In-frame RMSD is measured in the target-centred frame with no superposition, so
+  it is a placement error.  It is NOT comparable across runs that use different
+  antigen residue sets, since the frame origin moves.
+
+Finding 3: the fold-prior premise holds, decisively.  Unconditioned generation is
+80.6% helix / 0.0% sheet, matching the 70.6% median helix and 0% median sheet
+measured over 100 TrkA designs.
+
+Finding 4: framework sequence conditioning produces a correct Ig domain,
+untrained and with zero new parameters.  VH superposes at 3.70 A and VL at 6.82 A
+over 120 and 107 residues, against 18.54 / 16.39 A unconditioned.  Sheet content
+reaches 34.8% versus the real Fv's 39.2%, with helix eliminated entirely.  Only
+SEQUENCE is supplied -- no coordinates, no pose.  This is better than the plan
+assumed was reachable before any fine-tune, and it is internally controlled for
+memorisation of 1n8z: both conditions use the same model on the same structure,
+and only the conditioned one succeeds.
+
+Finding 5: placement gets nothing.  74.08 A in-frame for A versus 74.69 A for B,
+and zero hotspot contacts in either.  A's 24 antigen contacts are on some other
+face of the domain.  The Fv is built correctly and then placed wrongly, which is
+exactly the relative-orientation problem upstream deferred (issue #8) and the
+plan assigns to Stage 2.  Framework sequence conditioning does not address it.
+
+Finding 6, the failure mode: VH and VL collapse into each other.  572 inter-chain
+contacts versus 37 in the real Fv, essentially unchanged from the 567 measured
+with the broken antigen -- so this is robust, not an artifact of target
+preparation.  Two near-native domains interpenetrating rather than pairing across
+an interface, which is also why whole-Fv superposition is ~18 A in both conditions
+while A's individual domains are near-native.  Chain identity reaches the network
+only through chain_idx_pair, and that is evidently not enough to keep two domains
+apart -- the gap the plan attributes to Stage 1 plumbing plus an explicit
+chain-type signal, now measured.
+
+Note A has 7 chain breaks > 4.5 A versus 0 for B, so backbone continuity degraded.
+
+Still n = 1 per condition.  The 572-vs-37 and 3.70-vs-18.54 A gaps are far too
+large to be noise, but the secondary-structure percentages and the exact RMSDs
+could move.  To firm up: ~20 samples per condition and report distributions.
+
+
+4. Replication on a second complex: 1a2y, anti-lysozyme Fv + HEL
+-----------------------------------------------------------------
+    FW_COMPLEX=1a2y .venv/bin/python script_utils/framework_cond/framework_cond_fv.py
+
+The antigen matters, and HER2 domain IV was a poor choice.  It is a
+disulfide-stapled cysteine-rich module: Rg 20.97 A against 13.48 A for a globular
+118-mer (1.56x) and 15.3% cysteine against ~1.5% typical -- an extended strap,
+off-distribution for a model trained on PDB protein-protein interfaces.  1a2y's
+lysozyme is the opposite: 129 residues, Rg 13.99 A = 1.00x globular, no gaps,
+supplied whole with no truncation decisions, and the canonical antibody-antigen
+model system.  VH 116 + VL 107 = 223 designed; 162 framework, 61 CDR.
+
+  condition      helix  sheet  fw-match    Rg     VH-VL  ->AG (hotspot)  breaks
+  real 1a2y Fv    0.0%  36.8%       -    17.56 A     37    19 (19)          0
+  B  nothing     74.4%   2.2%     4.9%   16.89 A     27    61 (31)          0
+  A  framework    0.0%  39.0%   100.0%   16.22 A    571    36 (26)          1
+
+  condition      in-frame (placement)  superposed (whole Fv)  VH only  VL only
+  B  nothing            40.58 A              18.68 A         13.74 A  16.91 A
+  A  framework          22.31 A              18.52 A          5.13 A   6.71 A
+
+Finding 7: the main results replicate on an independent complex.  Fold prior
+74.4% helix / 2.2% sheet unconditioned (HER2: 80.6% / 0.0%).  Fold-class flip to
+0% helix and 39.0% sheet, which EXCEEDS the real Fv's 36.8%.  Near-native single
+domains, VH 5.13 A and VL 6.71 A (HER2: 3.70 / 6.82 A).  Two antibodies, two
+antigens, same outcome.
+
+Finding 8: the VH/VL collapse replicates almost exactly -- 571 contacts versus
+572 on HER2, against 37 in both real Fvs.  A reproducible failure mode.
+
+Finding 9, which RETRACTS finding 5: placement does respond to conditioning.
+On lysozyme it nearly halves, 40.58 -> 22.31 A.  On HER2 there was no effect
+(74.08 vs 74.69 A), and that was an artifact of the extended disulfide-strap
+target, not a property of the model.  22.31 A is still a bad placement, so the
+Stage 2 relative-orientation problem is real -- but it responds to framework
+conditioning, which is materially different from not responding at all.
+
+Do not use contact counts as a discriminator.  Hotspot contacts here are 26 (A),
+31 (B), 19 (real Fv), and B has 61 total antigen contacts versus the real Fv's
+19 -- B is smeared over the surface rather than docked.  Contacts misled the
+earlier HER2 reading in the same way; use in-frame RMSD instead.
+
+
+Caveats
+-------
+- 1n8z was deposited in 2003 and pdb_interfaces.yaml excludes nothing
+  antibody-shaped, so this structure is very likely in the pretraining set and
+  absolute recovery figures are flattered.
+- CDR ranges are approximate sequential Kabat, not ANARCI output.  Adequate for
+  a mechanism test, not for a dataset.
+- Inference plumbing does not exist: gen_dataset.py emits no residue_type or
+  mask_dict for the designed span, and no generation config sets
+  use_residue_type_feature.  No new weights are needed, but plumbing is.
+
+Outputs, one folder per run (all gitignored via script_utils/framework_cond/out/):
+
+  out/single_pass/              section 1, framework_cond_dump.py
+    vh_true_cdrflag.pdb         true VH; B-factor 50 on CDRs, 0 on framework
+    vh_pred_{A,B,C,D}*.pdb      single-pass predictions at t=0.5
+                                B-factor = per-residue CA deviation in A
+                                NOT structures to judge -- one denoising step
+
+  out/single_chain_gen/         section 2, framework_cond_generate.py
+    gen_{A_framework,B_none}.pdb   VH alone, 400-step generation from noise
+                                   note: B here is the 0%-helix tail draw
+
+  out/paired_fv/                section 3, framework_cond_fv.py  <- the real test
+    fv_TRUE.pdb / _withAG.pdb        reference, real 1n8z Fv
+    fv_B_none.pdb / _withAG.pdb      unconditioned
+    fv_A_framework.pdb / _withAG.pdb framework conditioned
+    chains in all of these: H = VH, L = VL, C = HER2 domain IV
+    the _withAG files include the antigen, for looking at the interface
+
+
+10. Distribution over 20 seeds, paired VH + VL, 1a2y (framework_cond_dist)
+------------------------------------------------------------------
+40 generations, 400 steps each, 20 seeds x 2 conditions.  Median [IQR].
+Reference: real 1a2y VH vs real VL = 37 contacts at 22.82 A centroid separation.
+
+  metric              A framework              B nothing
+  fw seq recovery     100.0 [100.0-100.0]      5.9 [4.8-7.4]
+  sheet %              37.9 [34.4-40.4]        2.2 [0.0-8.6]
+  helix %               0.0 [0.0-0.0]         59.9 [47.4-68.7]
+  VH superposed        4.91 [4.53-5.22] A     15.44 [14.72-16.29] A
+  VL superposed        6.77 [6.49-6.97] A     15.24 [14.75-15.99] A
+  VH-VL centroid       2.40 [2.15-2.71] A     18.43 [15.80-20.24] A
+  VH-VL contacts        546 [528-572]            68 [51-98]
+  VH Rg               15.78 [15.51-15.93] A   13.08 [12.96-13.59] A
+  in-frame RMSD       23.27 [22.27-24.12] A   30.05 [27.79-32.40] A
+
+Every IQR is non-overlapping.  All earlier n = 1 results replicate; none was a
+seed artifact.  Framework recovery is exactly 100% in 20 of 20 samples and the
+helix/sheet split is bimodal, not graded: 0% helix in 20 of 20 conditioned.
+
+Note B's near-native 18.43 A centroid separation is NOT evidence that B packs
+correctly.  B's chains are not Ig domains (2.2% sheet, Rg 13.08 A), so they
+carry no beta surfaces to fuse.  Conditioning buys the correct fold and then
+pays for it: the Rg rise 13.08 -> 15.78 A is the chains becoming extended
+sheet-bearing domains, which is what creates the inter-chain pairing
+opportunity in the first place.
+
+Caveat: in-frame RMSD is poor in BOTH conditions (23.27 vs 30.05 A), so
+placement relative to the antigen remains largely unsolved even where the fold
+is right.  Conditioning helps but 23 A is not a docked Fv.
+
+
+11. VH-only control: VL supplied as a fixed target (framework_cond_vhonly)
+------------------------------------------------------------------
+One noisy chain, matching training exactly.  Designed span = VH (116 res).
+Target = VL at its TRUE pose (107) + lysozyme (129), 236 residues, 19 hotspots.
+5 seeds per condition.
+
+  condition       VH-VL contacts  centroid   in-frame  superposed    Rg    ->AG
+  A framework           23         24.71 A    5.96 A     0.62 A    13.31 A   79
+  B nothing             23         24.69 A    7.49 A     3.34 A    13.32 A   75
+  real VH vs real VL    37         22.82 A       -          -         -       -
+
+Spread across seeds is ~0.01 A.  THE COLLAPSE DOES NOT OCCUR.  Contacts 23
+against 546 in the paired run; centroid 24.71 A against 2.40 A.
+
+Finding 10: the collapse is specific to two simultaneously-noisy chains.  Three
+points now separate chain count from conditioning:
+
+  run                              conditioned VH Rg   outcome
+  VH alone, no partner (sec. 2)         13.78 A         compact, 40.8% sheet
+  VH noisy + VL given (sec. 11)         13.31 A         0.62 A superposed
+  VH + VL both noisy (sec. 10)          15.78 A         fused, 2.40 A centroid
+
+Expansion and fusion appear ONLY when two chains are generated at once.
+Framework conditioning alone never produces them.  This supports the
+chain_idx_pair-semantics account: CroppingTransform2 (transforms.py:460) picks
+exactly ONE binder chain, so "different chain" was only ever learned to mean
+"that is the given target, do not be continuous with it", never "that is
+another domain you are also building".  The remedy is training against plan
+blocker #1, not a new architectural signal.
+
+IMPORTANT CAVEAT on section 11: this control is strongly over-determined and
+must NOT be read as evidence of design capability.  With VL at its true pose
+plus the antigen, the remaining chain is nearly determined by its context --
+B_none reaches 3.34 A superposed with only 37.8% framework match, and seed
+variance is ~0.01 A, meaning the noise draw barely matters.  The control
+establishes that one noisy chain does not collapse.  It establishes nothing
+about generating a VH de novo.
+
+
+12. CDR boundaries were wrong; IMGT numbering via anarcii (ab_numbering.py)
+------------------------------------------------------------------
+Plain ANARCI needs an hmmscan binary, which is not installed and could not be
+built here, so numbering uses anarcii 2.0.8 (OPIG's HMMER-free
+reimplementation, pulled in by abnumber 0.4.4).  Same IMGT output.
+
+The hardcoded sequential windows used in sections 1-11 are wrong:
+
+  chain  IMGT CDR  hardcoded  disagree  wrongly FREED  wrongly FROZEN
+  VH        25         34        15          12              3
+  VL        18         27         9           9              0
+
+21 true framework positions were left free to vary, including 1a2y VH
+sequential position 95 = IMGT 104, the conserved intradomain-disulfide
+cysteine.  IMGT CDR3 starts at 105, so an IMGT framework mask cannot expose it.
+Conserved Cys23 / Trp41 / Cys104 verified present in both chains; the IMGT mask
+exposes zero cysteines.
+
+  1a2y IMGT CDRs:  VH  GFSLTGYG / IWGDGNT / ARERDYRLDY
+                   VL  GNIHNY   / YTT     / QHFWSTPRT
+
+Finding 11: there is NO CDR cysteine problem.  Under IMGT labels condition A
+places 0.00 Cys/sample in the VH CDRs and 0.05 in the VL CDRs, with 2.20 per
+chain in framework against an expected 2.  The "Cys in CDR3" of section 9 was
+an artifact of the mislabel: the model was correctly placing the conserved
+cysteine at IMGT 104 in 20/20 samples.  What survives from section 9 is the
+PAIRING failure (VL 23-88 forms in only 5/20 despite both cysteines supplied
+and correct, plus 17 spurious inter-chain bonds), which is geometric and
+downstream of the two-chain collapse -- condition B, which does not collapse,
+had zero inter-chain bonds.
+
+Re-measurement of the section-10 samples under IMGT labels.  These were
+GENERATED with the bad mask, so this is a decomposition, not a corrected run:
+
+  region                              npos  native match  entropy  pairwise id
+  VH supplied AND IMGT framework       79      100.0%       0.00      100.0%
+  VH IMGT framework, NOT supplied      12       24.2%       1.99       33.0%
+  VH IMGT CDR                          25       36.8%       1.77       40.3%
+  VL supplied AND IMGT framework       80       99.8%       0.01       99.6%
+  VL IMGT framework, NOT supplied       9       24.4%       1.65       42.3%
+  VL IMGT CDR                          18       14.2%       2.32       24.0%
+
+Conditioning holds at exactly 100% over 79 supplied VH positions.  The fold
+prior recovers UNSUPPLIED framework at only ~24%, against a 5% chance floor
+from condition B, so the 21 mislabelled positions were getting the wrong
+residue in every run in sections 1-11.  framework_cond_dist.py now defaults to
+IMGT; FW_NUMBERING=legacy reproduces the old behaviour.
+
+
+13. Hotspots vs framework: a 2x2, VH alone (framework_cond_hotspot)
+------------------------------------------------------------------
+Sections 2-11 ALL supplied target_hotspot_mask, so the poor placement measured
+there was measured with hotspots already on; "add hotspots" was never an
+available experiment.  This is hotspots ON vs OFF crossed with framework
+sequence ON vs OFF.  Designed span is VH alone (116) against lysozyme (129),
+the only configuration where placement is both free and in-distribution: one
+noisy chain, and no partner chain pinning the pose as in section 11.
+10 seeds per cell, 1a2y, median [IQR].
+
+  cell          hs_cd      hs_min    ag_ct  ag_hs  hs_frac  inframe  superposed  sheet  helix
+  real VH       23.29      4.16        16     16    100%     0.00      0.00      42.2    0.0
+  A fw + hs     17.22      3.66        55   38.5    73.4%   17.13      1.27      42.2    0.0
+  B fw, no hs   38.96     19.88      26.5      0     0.0%   64.53      0.98      44.0    0.0
+  C hs, no fw   18.95      4.33      36.5   32.5    87.8%   25.67     15.04       3.9   46.6
+  D neither     39.80     25.52        24      0     0.0%   64.84     15.40       0.0   71.1
+
+Finding 12: the two signals are almost perfectly orthogonal.  Framework
+sequence controls FOLD and barely touches placement (A 17.22 vs C 18.95 hs_cd).
+Hotspots control PLACEMENT and barely touch fold (A 1.27 vs B 0.98 superposed;
+sheet 42.2 vs 44.0).  Two independent knobs, both working untrained.
+
+Finding 13: hotspots select the epitope, and without them the model binds the
+WRONG FACE rather than failing to bind.  Cells B and D still make ~25 antigen
+contacts but exactly 0 hotspot contacts, IQR 0-0 across all 10 samples each.
+With hotspots, 73-88% of contacts are hotspot contacts.
+
+Finding 14: single-chain conditioned VH reaches 1.27 A [0.88-1.42] superposed
+over 10 samples, from pure noise.  Compare 4.91 A for the same conditioning in
+the collapsing paired run (section 10).  The collapse was degrading fold
+accuracy too, not only chain separation.
+
+Finding 15: what remains unsolved is ORIENTATION and DEPTH, not fold or epitope
+choice.  Cell A has the right fold (1.27 A) at the right epitope (73.4%
+hotspot-selective) and still sits 17.13 A in-frame from native, with 55 antigen
+contacts against the real VH's 16 and a centroid 6 A CLOSER to the hotspot
+centroid than native (17.22 vs 23.29).  It is pressing into the epitope at the
+wrong rotation rather than docking onto it.
+
+Caveat: fw_match in this run uses the LEGACY mask (the run predates section
+12), so its 100% is over 82 positions, not the IMGT 91.  The placement metrics
+are unaffected by the mask.
+
+
+14. Corrected IMGT-mask regeneration (framework_cond_dist, FW_NUMBERING=imgt)
+------------------------------------------------------------------
+Same 20 seeds x 2 conditions as section 10, with the IMGT mask: 180 framework
+positions supplied instead of 162, 43 CDR instead of 61.  Median [IQR].
+
+  metric          legacy mask (sec. 10)   IMGT mask
+  fw_match        100.00                  100.00
+  sheet %          37.89                   36.77
+  helix %           0.00                    0.00
+  vh_rmsd           4.91 A                  5.34 A
+  vl_rmsd           6.77 A                  6.77 A
+  cent_d            2.40 A                  3.14 A
+  rg_h             15.78 A                 15.84 A
+  vhvl contacts   546                     537.5
+  inframe          23.27 A                 24.34 A
+
+Finding 16: correcting the labels buys sequence correctness and nothing
+structural.  Supplying 18 additional, genuinely-framework residues leaves every
+structural metric inside the IQR of the legacy run: the collapse persists
+(cent_d 3.14 A against 22.82 A real), fold accuracy is unchanged within noise,
+and secondary structure is flat.  What the mislabel actually cost was the 21
+positions themselves, which recovered at 24% instead of 100% (section 12) --
+a sequence defect, not a structural one.
+
+Sanity check passed: condition B is numerically IDENTICAL to section 10 on
+every structural metric (sheet 2.24, helix 59.87, cent_d 18.43, vhvl 68,
+inframe 30.05), differing only in fw_match (6.11 vs 5.86) because that is
+measured against a different mask.  B ignores the framework entirely, so with
+the same seeds it must reproduce exactly -- confirming the mask is the only
+thing that changed between the two runs.

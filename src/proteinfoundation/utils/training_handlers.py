@@ -193,6 +193,7 @@ def handle_batch_conditioning(
     batch = handle_target_dropout(batch, target_dropout_rate)
     batch = handle_motif_dropout(batch, motif_dropout_rate)
     batch = handle_folding_n_inverse_folding(batch, training_cfg)
+    batch = handle_framework_cond(batch, training_cfg)
 
     return batch, n_recycle
 
@@ -232,4 +233,41 @@ def handle_folding_n_inverse_folding(batch: dict, training_cfg: Any) -> dict:
             batch["use_ca_coors_nm_feature"] = True
         else:
             batch["use_residue_type_feature"] = True
+    return batch
+
+
+def handle_framework_cond(batch: dict, training_cfg: Any) -> dict:
+    """
+    Turn on antibody framework conditioning for the batch.
+
+    Sets ``use_framework_feature``, which makes ``OptionalResidueTypeSeqFeat``
+    supply residue types only at the framework mask rather than at every
+    position.  It is a separate flag from ``use_residue_type_feature`` on
+    purpose: that one is the inverse-folding augmentation, where the WHOLE
+    sequence is given.  Sharing it would turn an inverse-folding batch on an
+    antibody example into a framework-only batch with nothing in the logs to
+    show it.
+
+    Framework conditioning is the task here, not an augmentation, so the flag is
+    on for every batch by default.  Unconditional batches come from
+    ``framework_dropout_prob`` on the feature itself, which drops per sample
+    rather than per batch.
+
+    This handler never leaves both flags set: where inverse folding has already
+    claimed the batch, framework conditioning stands down for it, so each batch
+    trains exactly one of the two tasks.  With ``framework_cond`` absent or
+    false the handler is a no-op, so no existing config changes behaviour.
+
+    Args:
+        batch: Training batch.
+        training_cfg: Config with ``framework_cond`` (bool).
+
+    Returns:
+        Modified batch.
+    """
+    if not _safe_get(training_cfg, "framework_cond", False):
+        return batch
+    batch["use_framework_feature"] = not (
+        batch.get("use_residue_type_feature", False) or batch.get("use_ca_coors_nm_feature", False)
+    )
     return batch

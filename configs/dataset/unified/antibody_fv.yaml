@@ -1,0 +1,163 @@
+# Antibody Fv + antigen complexes, with framework sequence conditioning.
+#
+# Pipeline: trimmed mmCIF -> AtomArray -> atom37 Data -> atom37_transforms -> model
+#
+# Simple mode, not pipeline mode.  Pipeline mode would be needed to rehydrate an
+# atomworks IgAnnotation where the structure lives, but it effectively forces
+# `use_parse: true` (the complexa_ligand pipeline needs chain_iid, chain_entity,
+# pn_unit_entity and real CCD bond orders that load_any does not provide), and
+# that pipeline's FilterForProteinaLigandComplex keeps one randomly chosen
+# polymer chain when there are more than two chain ids.  VH, VL and antigen go
+# in; one chain comes out.  So the framework labels travel as a sidecar parquet
+# instead, keyed on (chain_id, res_id) -- both of which survive the atom37
+# conversion, unlike insertion codes.
+#
+# Build the inputs with:
+#   python -m script_utils.abdata.s1_fetch_summary
+#   python -m script_utils.abdata.s2_select
+#   python -m script_utils.abdata.s3_resolve
+#   python -m script_utils.abdata.s4_fetch_structures
+#   python -m script_utils.abdata.s5_annotate
+#   python -m script_utils.abdata.s6_write
+#   python -m script_utils.abdata.s7_cluster
+#   python -m script_utils.abdata.s8_parquet
+
+datamodule:
+  _target_: proteinfoundation.datasets.structure_data.StructureDataModule
+
+  # Two parquets rather than a positional split.  With val_metadata_file unset
+  # the module splits on iloc[:n_train], which is fine for a million-row corpus
+  # and not fine for a few hundred antibody complexes.
+  # ABDATA_DIR names the corpus so a rename does not break the recipe: the
+  # build directory has been abdata and is now abdata_full, and every path
+  # here followed it.  Override the whole directory in one place --
+  #   ABDATA_DIR=/path/to/runs/<snapshot>
+  # -- or point individual files at a snapshot on the command line.
+  metadata_file: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/parquet/train.parquet
+  val_metadata_file: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/parquet/val.parquet
+  base_dir: ""  # paths in the parquet are absolute
+  path_column: path
+  id_column: example_id
+
+  # 1, measured rather than chosen.  structure_collate_fn pads every sample to
+  # the longest in its batch, so a batch of 2 costs twice the LARGER sample
+  # rather than twice the average: on a 16 GB card batch 2 ran 0.520 s per
+  # example against 0.427 at batch 1 -- slower per example AND 10.0 GiB peak
+  # against 5.98 -- and batch 4 did not fit at all.  Raise it only after
+  # re-measuring with script_utils/batch_size_probe.py on the target GPU.
+  batch_size: 1
+  num_workers: 8
+
+  # Structure parsing here is not reliably deterministic: an example that
+  # loads 60/60 times serially has failed once under 4 workers, producing an
+  # atomize token where the sidecar expected a residue.  At batch_size 1 one
+  # such draw ends the run -- it cost a 7-hour job 6 minutes in.  Retry, then
+  # substitute a neighbouring example rather than die.  Substitution applies
+  # to TRAINING only; validation never substitutes, because a val loss over a
+  # different set of complexes than it names is a silently wrong number.
+  load_retries: 2
+  substitute_on_failure: true
+  pin_memory: true
+
+  # Cluster-balanced sampling over antigen homology groups (stage 7 writes the
+  # `cluster` column = `antigen_group`).  One epoch visits each group once and
+  # draws a different member each epoch, so the largest group -- 30 of the
+  # slice's 163 examples before dedup -- contributes one example per epoch
+  # instead of 18% of the gradient.  Dedup already removed the duplicates
+  # within a (group, Fv) pair; this handles the remaining imbalance, which is
+  # several distinct antibodies against the same antigen.
+  # Set cluster_column: null to sample examples uniformly instead.
+  cluster_column: cluster
+  cluster_sampling_mode: cluster-random
+  cluster_sampling_seed: 20261120
+
+  # "framework" must be listed or _allocate_budget raises once the group has
+  # any tokens (structure_data.py:569).  It comes after "target" so that the
+  # antigen is allocated first and a long framework block cannot starve it.
+  pad_group_priority: ["target", "framework"]
+
+  atom37_transforms:
+    - _target_: proteinfoundation.datasets.transforms.CoordsToNanometers
+    - _target_: proteinfoundation.datasets.transforms.GlobalRotationTransform
+
+    # Resolve the sidecar BEFORE the crop: _crop_graph (transforms.py:780)
+    # subsets every tensor whose leading dim is the residue count, so the
+    # per-residue masks ride through the crop for free and key resolution
+    # happens once, against the whole structure.
+    - _target_: proteinfoundation.datasets.antibody_transforms.FrameworkSidecarTransform
+      sidecar_path: ${oc.env:ABDATA_DIR,${oc.env:DATA_PATH}/abdata_full}/sidecars/framework_sidecar.parquet
+      verify_identity: true
+      require_match: true
+
+    # Offset residue_pdb_idx per chain.  Stage 6 renumbers every chain from 1,
+    # so rel_seq_sep -- which bins residue_pdb_idx[i] - residue_pdb_idx[j] with
+    # no chain term -- reports a separation of ZERO between VH residue i and VL
+    # residue i.  Measured on 1a2y: without the offset the two domains come out
+    # 1.3 A apart with 107 clashing CA pairs; with it, 3.4 A and 1 clash.
+    # Must run AFTER FrameworkSidecarTransform, which keys the sidecar join on
+    # the original residue_pdb_idx, and before the crop, which subsets rather
+    # than recomputes.
+    - _target_: proteinfoundation.datasets.antibody_transforms.ChainIndexOffsetTransform
+      offset: 500
+
+    # The Fv arrives whole; only the antigen is cropped.  CroppingTransform2
+    # adopts a single chain as the binder, which would keep VH or VL but not
+    # both.
+    - _target_: proteinfoundation.datasets.antibody_transforms.AntibodyCroppingTransform
+      crop_size: 500
+      interface_threshold: 8.0
+      dist_mode: "bb_ca"
+      data_mode: "all-atom"
+      antibody_chain_ids: ["H", "L"]
+      target_spatial_crop_threshold: 15.0
+
+    # Epitope hotspots.  These were deliberately absent while the framework
+    # conditioning was being established, so that a good result could not be
+    # ascribed to hotspots instead -- that ablation has now been run, and it
+    # also showed the cost of leaving them off: with no hotspots the model is
+    # never told WHERE to bind, and on the 5-complex overfit the epitope was
+    # recovered in only 8 of 15 samples, three of which built a correctly
+    # sized interface on the opposite face of the antigen.  Supplying 3-8
+    # hotspots moved that to 13 of 15, median recall 50% -> 78%, with no cost
+    # to geometry (per-chain RMSD 0.19-0.64 A, framework recovery 100%).
+    #
+    # min/max_perc are a FRACTION of the interface contacts, and the dimer
+    # configs' 0.0-0.2 rounds to a single hotspot on an Fv's ~10-16 interface
+    # residues, which is too weak to condition on.
+    # hotspot_dropout_prob is non-zero so the model still sees unconditioned
+    # batches and can be sampled without an epitope, mirroring
+    # framework_dropout_prob.
+    - _target_: proteinfoundation.datasets.transforms.ContactTransform
+      cutoff: 8.0
+      min_perc: 0.2
+      max_perc: 0.5
+      contact_prob: 1.0
+      contact_dropout_prob: 0.5
+      hotspot_dropout_prob: 0.25
+
+    - _target_: proteinfoundation.datasets.transforms.OpenFoldFrameTransform
+    - _target_: proteinfoundation.datasets.transforms.ChainBreakPerResidueTransform
+    - _target_: proteinfoundation.datasets.transforms.CenteringTransform
+      center_mode: "target"
+      data_mode: "all-atom"
+    - _target_: proteinfoundation.datasets.transforms.ExtractTargetCoordinatesTransform
+      compact_mode: true
+
+    # Drop antigen positions outside the model's 20-letter alphabet.  The
+    # target sequence feature one-hots seq_target into 20 classes, and the
+    # loader also emits UNK (21) and the atomize tokens <A> (32) / <G> (33)
+    # for ligands, glycans and modified residues -- any of which kills the run
+    # with a bare device-side assert.  This cannot be screened up front: the
+    # antigen crop is random, so whether such a token lands in the crop
+    # changes every epoch.  Scanning all 125 training examples by index found
+    # nothing, and training then died at step 42 on a 60-residue crop holding
+    # one <A>.
+    - _target_: proteinfoundation.datasets.antibody_transforms.DropNonStandardTargetResiduesTransform
+
+    # Compact the framework onto its own [k] axis and register the token group.
+    # Sequence-only (22 dims): supplying coordinates would supply a committed
+    # pose and hand the model most of the structure-prediction problem.
+    - _target_: proteinfoundation.datasets.antibody_transforms.ExtractFrameworkCoordinatesTransform
+      use_coords: false
+
+    - _target_: proteinfoundation.datasets.transforms.FilterTargetResiduesTransform

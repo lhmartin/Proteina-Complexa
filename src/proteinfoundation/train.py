@@ -113,7 +113,14 @@ def get_training_precision(cfg_exp, is_cluster_run: bool) -> str:
     if not cfg_exp.force_precision_f32:
         log_info("Using mixed precision")
         torch.set_float32_matmul_precision("medium")
-        if is_cluster_run:
+        # bf16 wherever the GPU supports it, not only on the cluster.  fp16
+        # brings a GradScaler, and with `skip_nan_grad` the optimiser can be
+        # stepped on an iteration the scaler never scaled, which fails as
+        # "No inf checks were recorded for this optimizer" -- on the first
+        # step, so the run dies at once rather than degrading.  bf16 needs no
+        # scaler, and every probe this recipe is compared against ran bf16, so
+        # matching it also keeps the numbers comparable.
+        if is_cluster_run or (torch.cuda.is_available() and torch.cuda.is_bf16_supported()):
             precision = "bf16-mixed"
         else:
             precision = "16"
@@ -282,7 +289,19 @@ def get_model_n_ckpt_resume(cfg_exp, ckpt_path_store: str) -> tuple[Proteina, st
             raise FileNotFoundError(f"Pre-trained checkpoint not found: {pretrain_ckpt_path}")
         log_info(f"Loading from pre-trained checkpoint path {pretrain_ckpt_path}")
         ckpt = torch.load(pretrain_ckpt_path, map_location="cpu", weights_only=False)
-        state_dict = _splice_pretrained_weights(model.state_dict(), ckpt["state_dict"])
+        # `skip_prefixes` defaults to dropping nn.concat_pair_factory, whose
+        # architecture has changed between versions.  When the shapes DO match,
+        # dropping it leaves a randomly initialised projection -- and under LoRA
+        # that projection is frozen (only lora_* params train), so it would feed
+        # noise into the pair representation for the whole run with nothing to
+        # correct it.  A recipe whose nn config matches its checkpoint should
+        # therefore set `pretrain_splice_skip_prefixes: []`.
+        splice_kwargs = {}
+        skip_prefixes = cfg_exp.get("pretrain_splice_skip_prefixes", None)
+        if skip_prefixes is not None:
+            splice_kwargs["skip_prefixes"] = tuple(skip_prefixes)
+            log_info(f"Splicing pre-trained weights with skip_prefixes={tuple(skip_prefixes)}")
+        state_dict = _splice_pretrained_weights(model.state_dict(), ckpt["state_dict"], **splice_kwargs)
         model.load_state_dict(state_dict, strict=False)
 
     # If not resuming from `last` ckpt training set seed
@@ -353,6 +372,185 @@ def store_n_log_configs(cfg_exp, cfg_data, run_name: str, ckpt_path_store: str, 
     store_n_log_config(cfg_data, cfg_data_file, wandb_logger)
 
 
+def _git_state() -> dict:
+    """Commit, branch and whether the tree was dirty when the run started.
+
+    A run whose code cannot be identified cannot be reproduced, and a dirty
+    tree is the common case during development -- recording it is what stops a
+    result being attributed to a commit that does not contain it.
+    """
+    import subprocess
+
+    def _run(*args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except Exception:
+            return ""
+
+    sha = _run("git", "rev-parse", "--short", "HEAD")
+    return {
+        "git_sha": sha or None,
+        "git_branch": _run("git", "rev-parse", "--abbrev-ref", "HEAD") or None,
+        "git_dirty": bool(_run("git", "status", "--porcelain")) if sha else None,
+    }
+
+
+def _split_facts(cfg_exp) -> dict:
+    """Sizes and provenance of the data this run actually reads.
+
+    These are the first things anyone asks of an old run -- how much data, how
+    many independent antigens, which snapshot -- and none of them can be read
+    off the config, which records paths rather than contents.  Antigen groups
+    matter more than row count here: the cluster sampler draws one example per
+    group per epoch, so groups, not rows, set the effective epoch.
+    """
+    out = {}
+    try:
+        import pandas as pd
+
+        dm = cfg_exp.dataset.datamodule
+        for split, key in (("train", "metadata_file"), ("val", "val_metadata_file")):
+            path = dm.get(key, None)
+            if not path or not os.path.exists(path):
+                continue
+            cols = ["example_id", "ig_type", "antigen_group"]
+            df = pd.read_parquet(path)
+            df = df[[c for c in cols if c in df.columns]]
+            out[f"data/n_{split}"] = len(df)
+            if "antigen_group" in df.columns:
+                out[f"data/n_{split}_antigen_groups"] = int(df.antigen_group.nunique())
+            if "ig_type" in df.columns:
+                for t, n in df.ig_type.value_counts().items():
+                    out[f"data/n_{split}_{t}"] = int(n)
+        train_path = str(dm.get("metadata_file", "") or "")
+        out["data/dir"] = os.path.dirname(train_path) or None
+        # A snapshot is immutable; the live corpus is not, and a run reading
+        # the live corpus can have its inputs change underneath it.
+        out["data/is_snapshot"] = bool(train_path) and "/runs/" in train_path
+    except Exception as exc:  # pragma: no cover - never block a run on metadata
+        out["data/facts_error"] = str(exc)[:120]
+    return out
+
+
+def _run_notes(cfg_exp, facts: dict, git: dict, precision: str) -> str:
+    """A few lines saying what this run is and what makes it different.
+
+    Written from the config rather than by hand so it cannot drift from what
+    actually ran.
+    """
+    dm = cfg_exp.dataset.datamodule
+    opt = cfg_exp.opt
+    hotspots = any("ContactTransform" in str(t.get("_target_", ""))
+                   for t in dm.get("atom37_transforms", []))
+    n_tr = facts.get("data/n_train", "?")
+    n_va = facts.get("data/n_val", "?")
+    n_gr = facts.get("data/n_train_antigen_groups", "?")
+    steps = opt.get("max_steps", -1)
+    lines = [
+        f"Framework-conditioned antibody Fv fine-tune, LoRA r={cfg_exp.lora.r} "
+        f"alpha={cfg_exp.lora.lora_alpha} on a frozen {os.path.basename(str(cfg_exp.pretrain_ckpt_path))}.",
+        f"Data: {n_tr} train / {n_va} val, {n_gr} antigen groups in train "
+        f"({'snapshot' if facts.get('data/is_snapshot') else 'LIVE corpus, may change mid-run'}) "
+        f"from {facts.get('data/dir')}.",
+        f"Conditioning: framework on (dropout {cfg_exp.nn.get('framework_dropout_prob')}), "
+        f"epitope hotspots {'on' if hotspots else 'OFF'}, antigen as target conditioning.",
+        f"Schedule: {'unbounded' if steps in (-1, None) else f'{steps} steps'} at lr {opt.lr}, "
+        f"batch {dm.get('batch_size')}, {precision}, validating every "
+        f"{opt.get('val_check_interval')} steps on the held-out loss.",
+        f"Code: {git.get('git_branch')}@{git.get('git_sha')}"
+        f"{' (dirty tree)' if git.get('git_dirty') else ''}.",
+    ]
+    return "\n".join(lines)
+
+
+def _run_tags(cfg_exp, facts: dict, precision: str) -> list:
+    """Short, filterable facts -- the axes runs are actually compared along."""
+    dm = cfg_exp.dataset.datamodule
+    hotspots = any("ContactTransform" in str(t.get("_target_", ""))
+                   for t in dm.get("atom37_transforms", []))
+    steps = cfg_exp.opt.get("max_steps", -1)
+    n_tr = facts.get("data/n_train")
+    tags = [
+        "antibody_fv",
+        f"lora_r{cfg_exp.lora.r}",
+        "hotspots" if hotspots else "no_hotspots",
+        f"fw_dropout_{cfg_exp.nn.get('framework_dropout_prob')}",
+        precision,
+    ]
+    if n_tr:
+        # Bucketed, so runs group together instead of each run minting
+        # its own unique tag.
+        tags.append(f"train_{'%.1fk' % (n_tr / 1000) if n_tr >= 1000 else n_tr}")
+    if steps not in (-1, None):
+        tags.append(f"steps_{steps // 1000}k" if steps >= 1000 else f"steps_{steps}")
+    if facts.get("data/is_snapshot"):
+        tags.append("snapshot")
+    return tags
+
+
+class BestValTracker(L.Callback):
+    """Record the best held-out loss and where it happened.
+
+    Without this a finished run reports only its LAST validation, which for an
+    overfitting run is its worst: the 125-example run ended at val 4.75 having
+    bottomed at 3.47 thirteen thousand steps earlier, and the checkpoint worth
+    evaluating was the one next to the minimum, not the one at the end.
+    Knowing the minimum and its step is what makes that recoverable.
+    """
+
+    def __init__(self):
+        self.best = float("inf")
+        self.best_step = None
+        self.last = float("nan")
+
+    def on_validation_epoch_end(self, trainer, pl_module):
+        v = trainer.callback_metrics.get("val/loss")
+        if v is None:
+            return
+        v = float(v)
+        self.last = v
+        if v < self.best:
+            self.best, self.best_step = v, int(trainer.global_step)
+        if trainer.logger is not None and hasattr(trainer.logger, "experiment"):
+            try:
+                trainer.logger.experiment.summary["val/best_loss"] = self.best
+                trainer.logger.experiment.summary["val/best_step"] = self.best_step
+                trainer.logger.experiment.summary["val/last_loss"] = v
+                # How far past its own best the run has drifted: the plainest
+                # single number for "this is now overfitting".
+                trainer.logger.experiment.summary["val/drift_from_best"] = v - self.best
+            except Exception:
+                pass
+
+
+def _scrub_wandb_placeholders() -> None:
+    """Drop the `.env` wandb placeholders so a long run is actually logged.
+
+    `.env_example` ships `WANDB_API_KEY` and `WANDB_ENTITY` as placeholders,
+    and `load_dotenv()` injects them into the environment where they take
+    precedence over a working `~/.netrc` credential.  Both fail late rather
+    than loudly: a short key is refused at `wandb.init`, and a bad entity is
+    ACCEPTED at init and only fails on upload -- after the run has done its
+    work.  With `log.wandb_entity: null` the entity comes from the
+    environment, so the placeholder is what a training run would use.
+
+    `script_utils/exp_logging.py` does the same for the probe scripts; the
+    logic is duplicated rather than imported because `src/` does not depend on
+    `script_utils/`.
+    """
+    key = os.environ.get("WANDB_API_KEY", "")
+    if key and len(key) < 40:
+        os.environ.pop("WANDB_API_KEY", None)
+        log_info(f"wandb: ignoring the placeholder WANDB_API_KEY from .env ({len(key)} "
+                 "chars, needs 40+); falling back to ~/.netrc")
+    ent = os.environ.get("WANDB_ENTITY", "")
+    if ent.startswith("YOUR_") or ent.upper() in ("CHANGEME", "TODO", "NONE", "NULL"):
+        os.environ.pop("WANDB_ENTITY", None)
+        log_info(f"wandb: ignoring the placeholder WANDB_ENTITY from .env ({ent}); "
+                 "using the account default")
+
+
 @hydra.main(
     version_base=None,
     config_path="../../configs",
@@ -360,6 +558,7 @@ def store_n_log_configs(cfg_exp, cfg_data, run_name: str, ckpt_path_store: str, 
 )
 def main(cfg_exp) -> None:
     load_dotenv()
+    _scrub_wandb_placeholders()
     log_info(f"Name of config being used: {HydraConfig.get().job.config_name}")
 
     is_cluster_run = check_cluster()
@@ -383,11 +582,22 @@ def main(cfg_exp) -> None:
         wandb_id = run_name
         wandb_entity = cfg_exp.log.get("wandb_entity", None)
         logger.info(f"Using WandB logger with project={wandb_project}, run name={wandb_id}, entity={wandb_entity}")
+        # Derived, not hand-written: a run has to be interpretable months
+        # later without the terminal it was launched from, and anything typed
+        # by hand drifts from what actually ran.
+        _precision = get_training_precision(cfg_exp, is_cluster_run)
+        _facts = _split_facts(cfg_exp)
+        _git = _git_state()
         wandb_logger = WandbLogger(
             project=wandb_project,
             id=run_name,
             entity=wandb_entity,
+            notes=_run_notes(cfg_exp, _facts, _git, _precision),
+            tags=_run_tags(cfg_exp, _facts, _precision),
+            group=cfg_exp.log.get("wandb_group", "antibody_fv_train"),
         )
+        wandb_logger.experiment.config.update(
+            {**_facts, **_git, "precision": _precision}, allow_val_change=True)
 
     Trainer = L.Trainer
 
@@ -405,6 +615,11 @@ def main(cfg_exp) -> None:
     show_prog_bar = show_prog_bar or not is_cluster_run
     trainer = Trainer(
         max_epochs=cfg_exp.opt.max_epochs,
+        # A step budget, which is how a bounded run is actually specified: with
+        # max_epochs alone the length depends on the epoch size, and the epoch
+        # size depends on the cluster-balanced sampler rather than on the
+        # number of examples.  -1 leaves it unlimited, as before.
+        max_steps=cfg_exp.opt.get("max_steps", -1),
         accelerator=cfg_exp.hardware.accelerator,
         devices=cfg_exp.hardware.ngpus_per_node_,  # This is number of gpus per node, not total
         num_nodes=cfg_exp.hardware.nnodes_,
@@ -424,10 +639,60 @@ def main(cfg_exp) -> None:
         gradient_clip_algorithm="norm",
         gradient_clip_val=1.0,
         limit_train_batches=cfg_exp.opt.get("limit_train_batches", None),
+        # A datamodule that supplies its own sampler (e.g. cluster-balanced
+        # sampling) must keep it: Lightning otherwise replaces it with a
+        # DistributedSampler under DDP and the custom sampling is silently
+        # discarded.  Such a sampler is responsible for its own rank
+        # partitioning.
+        use_distributed_sampler=not getattr(datamodule, "uses_custom_sampler", False),
     )
     # Create model, warm-up or last ckpt
+    best_val = BestValTracker()
+    callbacks.append(best_val)
     model, resume_ckpt_path = get_model_n_ckpt_resume(cfg_exp, ckpt_path_store)
+    if wandb_logger is not None:
+        # Logged against the data size, because the ratio between them is what
+        # decides whether a run can overfit -- 10.8M trainable against 125
+        # examples did, badly, and that is not visible from either number
+        # alone.
+        n_train_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in model.parameters())
+        wandb_logger.experiment.config.update(
+            {"trainable_params": n_train_params, "total_params": n_total,
+             "frozen_params": n_total - n_train_params,
+             "resumed_from": resume_ckpt_path},
+            allow_val_change=True)
     trainer.fit(model, datamodule, ckpt_path=resume_ckpt_path)
+
+    # Write the outcome into the run's own notes.  A run that records only its
+    # inputs leaves the next reader to re-derive what happened from curves;
+    # this states it, including the unflattering version.
+    if wandb_logger is not None and best_val.best_step is not None:
+        try:
+            train_last = trainer.callback_metrics.get("train_loss_epoch")
+            train_last = float(train_last) if train_last is not None else float("nan")
+            drift = best_val.last - best_val.best
+            if best_val.best_step >= int(0.9 * max(trainer.global_step, 1)):
+                verdict = ("val was still improving at the end, so more steps "
+                           "may help")
+            else:
+                verdict = (
+                    f"val bottomed at step {best_val.best_step} of "
+                    f"{trainer.global_step} and ended {drift:+.3f} above its best, "
+                    "which is overfitting rather than divergence -- more DATA, "
+                    "not more steps"
+                )
+            outcome = (
+                f"\n\nOutcome: best val/loss {best_val.best:.3f} at step "
+                f"{best_val.best_step}; final train_loss_epoch {train_last:.3f}. "
+                f"{verdict}. Evaluate the checkpoint nearest step "
+                f"{best_val.best_step}, not the last one."
+            )
+            run = wandb_logger.experiment
+            run.notes = (run.notes or "") + outcome
+            log_info(outcome.strip())
+        except Exception as exc:
+            log_info(f"could not write outcome to wandb notes: {exc}")
 
 
 if __name__ == "__main__":
